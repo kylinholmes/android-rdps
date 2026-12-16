@@ -11,6 +11,16 @@
 - **精准交互**：优先 `InputManager.injectInputEvent`（`SOURCE_MOUSE` 精确绝对坐标、悬停/滚轮/右键/导航键/Unicode 输入），自动互补 `/dev/uinput` 回退，消除双光标并防止快捷键粘键。
 - **广适配多 ROM & 通用 Root 模块**：纯 `/data/adb` 部署、零 `/system`/`/vendor` 修改，兼容 Magisk / KernelSU / APatch；`helper` 按需拉起并默认降权 `UID 2000 (shell)`；内置模块 **WebUI（`webroot/`）**、`action.sh` 与一键 ROM 诊断命令 `rdpsd --probe`。
 
+## 架构概览
+
+```mermaid
+flowchart LR
+    PC["Windows 10/11 mstsc / FreeRDP"] <-->|"TLS + NLA / RDPGFX AVC420 / FastPath Input"| RDPSD["rdpsd (Rust, root)"]
+    RDPSD <-->|"Unix Socket (SO_PEERCRED)"| HELPER["rdps-helper (Java/ART, UID 2000 shell)"]
+    HELPER <-->|"VirtualDisplay + MediaCodec + InputManager"| SF["Android SurfaceFlinger / System"]
+    MOD["模块 WebUI & action.sh"] -->|"白名单 CLI / stdin 设密"| RDPSD
+```
+
 ## 文档
 
 - [需求文档](docs/requirements.md)

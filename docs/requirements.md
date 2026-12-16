@@ -26,6 +26,14 @@
 
 ## 3. 使用场景
 
+```mermaid
+flowchart LR
+    PC["Windows mstsc / FreeRDP"] -->|"TCP 3389 (TLS + NLA)"| RDPSD["rdpsd (root 守护进程)"]
+    WEBUI["模块 WebUI / action.sh"] -->|"配置 / 密码 / --probe / 启停"| RDPSD
+    RDPSD <-->|"Unix Socket"| HELPER["rdps-helper (按需拉起)"]
+    HELPER <-->|"镜像捕获 / 输入 / 旋转 / 熄背光"| ANDROID["Android Display 0 (SystemUI + Apps)"]
+```
+
 - **S1 无屏/息屏远程桌面**：手机物理屏损坏或息屏，开机联网（Wi-Fi / USB 网卡 / EasyTier）后，Windows 用 `mstsc` 直接连接 `手机IP:3389`，弹窗认证通过后看到 Android 画面并操作。
 - **S2 有屏镜像与熄背光**：物理屏正常显示时远程同步镜像；可选在会话期间熄灭物理背光（`turn_screen_off`）以省电防烧屏。
 - **S3 模块内配置与诊断**：用户在 Root 管理器中打开模块 WebUI（或点击 Action），无需手动改 TOML 即可设置密码、调整帧率/码率/端口、查看 TLS 指纹与一键运行 ROM 适配自检。

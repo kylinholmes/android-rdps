@@ -22,45 +22,49 @@
 
 ## 2. 总体架构
 
-```
-┌────────────────── Android 11–16+ Root 设备（Magisk / KernelSU / APatch）──────────────────┐
-│                                                                                            │
-│  Android 原生框架不动（Zygote / SystemUI / Launcher / 所有 App）                             │
-│                             │  窗口 → Surface                                               │
-│                             ▼                                                              │
-│  ┌────────────────────────────────────────────────────────────────────────────────────┐    │
-│  │ SurfaceFlinger（display 0 合成，动态查询逻辑分辨率与旋转角）                           │    │
-│  │   ├──▶ 物理面板 / HWC（可选 setDisplayPowerMode(OFF) 熄灭背光）                       │    │
-│  │   └──▶ VirtualDisplay（DisplayManager 或 SurfaceControl 双路径自动探测）              │    │
-│  │               │ Surface（零拷贝，16 像素对齐的 W_vid × H_vid）                        │    │
-│  └───────────────┼────────────────────────────────────────────────────────────────────┘    │
-│                  ▼                                                                         │
-│  ┌──── rdps-helper（Java/ART，按需拉起，默认 UID 2000 shell，PR_SET_PDEATHSIG）───────┐     │
-│  │  • DisplayCapture（DisplayManager / SurfaceControl 双后端 + DisplayListener）     │     │
-│  │  • MediaCodec（video/avc 硬编渐进降级 + REPEAT_PREV_FRAME + 手动拼 SPS/PPS）       │     │
-│  │  • InputManager.injectInputEvent（SOURCE_MOUSE 绝对指针 / KeyEvent / Unicode）     │     │
-│  │  • RotationController（IWindowManager 优先，wm 回退） & PowerController            │     │
-│  └──────────────────────────┬────────────────────────────────▲────────────────────────┘     │
-│                             │ AU 帧流 + 事件                  │ 控制 + 输入命令              │
-│                             │ Unix Socket（0600 + SO_PEERCRED 校验）                        │
-│  ┌──────────────────────────▼────────────────────────────────┴────────────────────────┐     │
-│  │ rdpsd（Rust 守护进程，UID 0，常驻 <30MB）                                           │     │
-│  │  ┌──────────────┐  ┌──────────────────────────────────┐  ┌──────────────────────┐  │     │
-│  │  │ 会话与运维    │  │ RDP 协议栈（ironrdp-* + sspi）    │  │ 输入路由与兜底        │  │     │
-│  │  │ 单客户端抢占  │  │ X.224 → TLS → CredSSP(NTLMv2)    │  │ 坐标映射(减 ox,oy)   │  │     │
-│  │  │ CLI / --probe│  │ → MCS/GCC → Finalization         │  │ 快捷键拦截/防粘键     │  │     │
-│  │  │ 配置 / 日志   │  │ → drdynvc/ZGFX → RDPGFX(AVC420)  │  │ uinput 回退后端       │  │     │
-│  │  └──────────────┘  │ GOP 安全背压 / SYSPTR_NULL        │  └──────────────────────┘  │     │
-│  │                    └────────────────┬─────────────────┘                            │     │
-│  └─────────────────────────────────────┼──────────────────────────────────────────────┘     │
-│                                        │ TCP 3389（TLS + NLA/CredSSP）                      │
-│  [模块管理入口] webroot/index.html（WebUI） & action.sh ──▶ 调用 rdpsd CLI / 读写配置        │
-└────────────────────────────────────────┼────────────────────────────────────────────────────┘
-                                         ▼
-                       ┌────────────────────────────────────┐
-                       │ Windows 10/11 原生 mstsc / FreeRDP │
-                       │ 弹窗 NLA 认证 → AVC420 硬解 → 回发输入│
-                       └────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph Android["Android 11-16+ Root 设备 (Magisk / KernelSU / APatch)"]
+        FW["Android 原生框架 (Zygote / SystemUI / Launcher / Apps)"]
+
+        subgraph SF["SurfaceFlinger (display 0 合成)"]
+            HWC["物理面板 / HWC (可选 setDisplayPowerMode OFF)"]
+            VD["VirtualDisplay (DisplayManager / SurfaceControl 双路径)"]
+        end
+
+        subgraph Helper["rdps-helper (Java/ART, 按需拉起, 默认 UID 2000 shell)"]
+            CAP["DisplayCapture + DisplayListener (300ms 防抖)"]
+            ENC["MediaCodec H.264 硬编 (渐进降级 + 手动拼 SPS/PPS)"]
+            INJ["InputManager.injectInputEvent (SOURCE_MOUSE / KeyEvent / Unicode)"]
+            ROT["RotationController & PowerController"]
+        end
+
+        subgraph Daemon["rdpsd (Rust 守护进程, UID 0, 空闲 < 30MB)"]
+            SESS["会话管理 & 单客户端抢占 & CLI (--probe)"]
+            PROTO["RDP 协议栈 (ironrdp-* + sspi + rustls)"]
+            GFX["RDPGFX (AVC420 + 居中映射 + GOP 背压 + SYSPTR_NULL)"]
+            INP["输入路由 (坐标映射 / 快捷键拦截 / 防粘键 / uinput 回退)"]
+        end
+
+        MGR["模块管理入口: webroot WebUI & action.sh"]
+    end
+
+    CLIENT["Windows 10/11 原生 mstsc / FreeRDP"]
+
+    FW -->|"窗口 Surface"| SF
+    SF --> HWC
+    SF --> VD
+    VD -->|"零拷贝 Surface (16 像素对齐)"| ENC
+    CAP -.->|"控制与监听"| VD
+    ENC -->|"Annex-B AU 帧流 + 事件 (Unix Socket 0600 + SO_PEERCRED)"| GFX
+    INP -->|"输入命令 (首选 InputManager)"| INJ
+    SESS -->|"启停 / 旋转 / 重配置命令"| ROT
+    SESS -->|"按需拉起 + PR_SET_PDEATHSIG"| Helper
+    MGR -->|"ksu.exec 白名单 CLI (密码仅走 stdin)"| SESS
+    PROTO <--> GFX
+    PROTO <--> INP
+    PROTO <--> SESS
+    PROTO <-->|"TCP 3389 (TLS 1.2+ / CredSSP NLA / RDPGFX AVC420)"| CLIENT
 ```
 
 ## 3. 代码结构（Rust Workspace + Android 模块）
@@ -166,6 +170,23 @@ android-rdps/
   6. **严格认证前置与单客户端抢占**：在 `CredSspServer` 返回 `SEC_E_OK` 之前，**绝不拉起 `rdps-helper`、不创建虚拟屏/输入设备、也不影响当前活跃会话**。认证通过后，若策略为 `preempt`（默认）且已有活跃会话，先向旧会话发优雅取消信号并等待资源释放完毕，再激活新会话；若为 `reject` 则拒绝新连接。
   7. **MCS / GCC / Licensing / Capability / Connection Finalization**：由 `ironrdp-acceptor` 标准状态机完成（含 `Demand Active` → `Confirm Active` → `Synchronize` / `Control` / `Font Map` 完整收尾，以及 `drdynvc` 静态通道绑定）。
 
+```mermaid
+flowchart LR
+    ACCEPT["TCP accept"] --> CIDR{"allowed_cidrs 校验"}
+    CIDR -->|"拒绝"| DROP["关闭连接"]
+    CIDR -->|"放行"| LIMIT{"LRU 封禁 & Semaphore(2) & 10s 超时"}
+    LIMIT -->|"受限/超时"| DROP
+    LIMIT -->|"通过"| X224["X.224 仅接受 PROTOCOL_HYBRID"]
+    X224 --> TLS["TLS 1.2+ (自签 RSA 2048)"]
+    TLS --> NLA["CredSSP / NTLMv2 (剥离域前缀 + nt_hash)"]
+    NLA -->|"失败: LRU 计次退避"| DROP
+    NLA -->|"SEC_E_OK"| POLICY{"已有活跃会话?"}
+    POLICY -->|"preempt"| PREEMPT["优雅关闭旧会话并释放 helper"]
+    POLICY -->|"reject"| DROP
+    POLICY -->|"无"| ACTIVE["拉起 rdps-helper 并进入 Active 会话"]
+    PREEMPT --> ACTIVE
+```
+
 ### 5.2 画布几何、无感旋转与 RDPGFX（`rdps-gfx`）
 
 1. **居中几何计算**：
@@ -195,6 +216,19 @@ android-rdps/
    - 正常处于 `Streaming`：收到帧即发；若 `in_flight >= max_in_flight` 或下行通道满，立刻切到 `WaitingForIdr`，**静默丢弃后续所有非 IDR 帧**并向 `helper` 发送 `RequestKeyframe`。
    - 处于 `WaitingForIdr`：直到收到带 SPS/PPS 的新 IDR 且 `in_flight < max_in_flight` 才发送并切回 `Streaming`。绝不发送缺参考帧的残缺 P 帧。
 
+```mermaid
+stateDiagram-v2
+    state "等待关键帧 (WaitingForIdr)" as WaitIDR
+    state "正常流式发送 (Streaming)" as Stream
+
+    [*] --> WaitIDR: 会话建立 / 旋转重建
+    WaitIDR --> WaitIDR: 收到 P 帧，静默丢弃
+    WaitIDR --> Stream: 收到 IDR(带 SPS/PPS) 且未确认帧未满，发送
+    Stream --> Stream: 收到帧且未确认帧未满，发送
+    Stream --> WaitIDR: 未确认帧达上限或写阻塞，丢弃并 RequestKeyframe
+    Stream --> WaitIDR: DisplayChanged 旋转重建
+```
+
 ### 5.3 输入与光标管理（`rdps-input`）
 
 1. **坐标映射与边界处理**：
@@ -218,38 +252,68 @@ android-rdps/
 
 ### 6.1 连接建立（NLA + RDPGFX AVC420）
 
-```
-mstsc ──TCP──▶ rdpsd:3389
-mstsc ──X.224 ConnReq(HYBRID)──▶ rdpsd
-rdpsd ──X.224 ConnConfirm(HYBRID)──▶ mstsc
-mstsc ◀── TLS 1.2+ 握手（自签证书，指纹校验）──▶ rdpsd
-mstsc ◀── CredSSP / NTLMv2 认证（校验 username + nt_hash）──▶ rdpsd
-  [认证通过：如已有旧会话则抢占清理；按需拉起 rdps-helper (UID 2000)]
-mstsc ──MCS Connect Initial(desktopW, desktopH, drdynvc)──▶ rdpsd
-rdpsd ──MCS Connect Response + Erect/Attach/Join──▶ mstsc
-mstsc ◀── ClientInfo / Licensing(VALID_CLIENT) / Capabilities(Demand & Confirm Active) ──▶ rdpsd
-mstsc ◀── Connection Finalization (Synchronize / Control / Font List & Font Map) ──▶ rdpsd
-rdpsd ──FastPath Pointer(SYSPTR_NULL)──▶ mstsc
-mstsc ◀── drdynvc Create(Microsoft::Windows::RDS::Graphics) ──▶ rdpsd
-mstsc ◀── RDPGFX CapsAdvertise / CapsConfirm(AVC420) ──▶ rdpsd
-rdpsd ──ResetGraphics(desktopW, desktopH) + CreateSurface(W_vid, H_vid) + MapSurfaceToOutput(ox, oy)──▶ mstsc
-rdpsd ──helper: Start(W_vid, H_vid, fps, bitrate)──▶ rdps-helper
-rdps-helper ──IDR(带 SPS/PPS)──▶ rdpsd ──StartFrame / WireToSurface1(AVC420) / EndFrame──▶ mstsc
-mstsc ──FrameAcknowledge──▶ rdpsd
+```mermaid
+sequenceDiagram
+    participant C as mstsc / FreeRDP
+    participant S as rdpsd (Rust, root)
+    participant H as rdps-helper (Java, UID 2000)
+
+    C->>S: TCP 连接 3389 (allowed_cidrs + 并发限流 + 10s 超时)
+    C->>S: X.224 Connection Request (PROTOCOL_HYBRID)
+    S-->>C: X.224 Connection Confirm (HYBRID)
+    C->>S: TLS 1.2+ ClientHello
+    S-->>C: 自签证书 (SHA-256 / SHA-1 指纹核对) & TLS Finished
+    C->>S: CredSSP / NTLMv2 认证 (pubKeyAuth + username/nt_hash)
+    S-->>C: CredSSP 认证通过 (SEC_E_OK)
+
+    Note over S: 认证通过后再抢占旧会话并按需拉起 helper
+    S->>H: 拉起 rdps-helper (降权 shell + PR_SET_PDEATHSIG)
+    H-->>S: Unix Socket 连接 (SO_PEERCRED 校验) + DisplayInfo & 对齐步长
+
+    C->>S: MCS Connect Initial (desktopW, desktopH, drdynvc)
+    S-->>C: MCS Connect Response + Erect / Attach / Channel Join
+    C->>S: ClientInfo PDU
+    S-->>C: Licensing(VALID_CLIENT) + Demand Active
+    C->>S: Confirm Active + Synchronize / Control / Font List
+    S-->>C: Synchronize / Control / Font Map
+    S-->>C: FastPath Pointer (SYSPTR_NULL 消除双光标)
+
+    S-->>C: drdynvc Create (Microsoft::Windows::RDS::Graphics)
+    C->>S: RDPGFX CapsAdvertise
+    S-->>C: RDPGFX CapsConfirm (AVC420)
+    S-->>C: ResetGraphics(desktopW, desktopH) + CreateSurface(W_vid, H_vid) + MapSurfaceToOutput(ox, oy)
+    S->>H: Start(W_vid, H_vid, fps, bitrate)
+
+    loop 持续帧流 (GOP 安全背压)
+        H-->>S: H.264 Annex-B AU (首帧 IDR 含 SPS/PPS)
+        S-->>C: StartFrame / WireToSurface1(AVC420) / EndFrame
+        C->>S: FrameAcknowledge
+    end
 ```
 
 ### 6.2 无感旋转时序
 
-```
-mstsc ──FastPath Key(Ctrl+Alt+Shift+R)──▶ rdpsd
-  [rdps-input 拦截并向 Android 补发修饰键 KEY_UP]
-rdpsd ──Rotate(next)──▶ rdps-helper ──▶ IWindowManager.freezeRotation / wm
-  [display 0 旋转，DisplayListener 300ms 防抖]
-rdps-helper ──DisplayChanged(newLogicalW, newLogicalH, rot)──▶ rdpsd
-  [rdpsd 计算新 (W_vid', H_vid', ox', oy')，更新输入映射，置 WaitingForIdr]
-rdpsd ──Reconfigure(W_vid', H_vid')──▶ rdps-helper（重建 VirtualDisplay + MediaCodec）
-rdpsd ──ResetGraphics(原 desktopW, 原 desktopH) + CreateSurface + MapSurfaceToOutput──▶ mstsc
-rdps-helper ──新 IDR(带 SPS/PPS)──▶ rdpsd ──WireToSurface1(AVC420)──▶ mstsc
+```mermaid
+sequenceDiagram
+    participant C as mstsc / FreeRDP
+    participant S as rdpsd (Rust, root)
+    participant H as rdps-helper (Java, UID 2000)
+    participant A as Android Display / WM
+
+    C->>S: FastPath Key (Ctrl+Alt+Shift+R)
+    Note over S: 拦截快捷键并向 Android 补发所有已按修饰键 KEY_UP
+    S->>H: Rotate(next)
+    H->>A: IWindowManager.freezeRotation / wm user-rotation lock
+    A-->>H: DisplayListener 变更回调 (300ms 防抖合并)
+    H-->>S: DisplayChanged(newLogicalW, newLogicalH, rotation)
+
+    Note over S: 重算 16 对齐 (W_vid', H_vid', ox', oy'), 更新输入映射, 切 WaitingForIdr
+    S->>H: Reconfigure(W_vid', H_vid')
+    Note over H: 重建 VirtualDisplay + MediaCodec (重新获取 csd-0)
+    S-->>C: ResetGraphics(原 desktopW, 原 desktopH) 清屏
+    S-->>C: CreateSurface(newId, W_vid', H_vid') + MapSurfaceToOutput(ox', oy')
+    H-->>S: 新 IDR (带 SPS/PPS)
+    S-->>C: StartFrame / WireToSurface1(AVC420) / EndFrame
 ```
 
 ## 7. 诊断与测试验证策略
