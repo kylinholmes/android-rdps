@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Android / Java / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.dex
+*.class
+*.jar
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local secrets / runtime artifacts
+*.pem
+*.key
+*.cer
+*.rdp
+rdpsd.toml
+*.log
