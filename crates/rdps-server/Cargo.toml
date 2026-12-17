@@ -9,6 +9,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
+ironrdp-displaycontrol.workspace = true
 ironrdp-dvc.workspace = true
 ironrdp-egfx.workspace = true
 ironrdp-pdu.workspace = true

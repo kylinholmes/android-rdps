@@ -91,6 +91,9 @@ pub enum ControlCommand {
         height: u32,
         fps: u32,
     },
+    SetCursor {
+        visible: bool,
+    },
     Stop,
 }
 
@@ -211,6 +214,12 @@ impl SessionBridge {
         let _ = self.control_tx.try_send(ControlCommand::RequestKeyframe);
     }
 
+    pub fn set_android_cursor(&self, visible: bool) {
+        let _ = self
+            .control_tx
+            .try_send(ControlCommand::SetCursor { visible });
+    }
+
     pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         self.control_tx
             .send(ControlCommand::StartRgba { width, height, fps })
@@ -299,6 +308,7 @@ impl SessionBridge {
                                 interval = tokio::time::interval(Duration::from_millis((1000 / fps.clamp(1, 60)) as u64));
                                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             }
+                            Some(ControlCommand::SetCursor { .. }) => {}
                             Some(ControlCommand::Stop) => {
                                 mode = MockMode::Idle;
                             }
@@ -376,7 +386,7 @@ impl SessionBridge {
         let staged_dex = stage_helper_dex_for_runtime(helper_dex)?;
 
         let attempts: Vec<(&str, bool)> = match uid_policy {
-            HelperUidPolicy::Auto => vec![("shell(uid=2000)", true), ("root(uid=0)", false)],
+            HelperUidPolicy::Auto => vec![("root(uid=0)", false), ("shell(uid=2000)", true)],
             HelperUidPolicy::Shell => vec![("shell(uid=2000)", true)],
             HelperUidPolicy::Root => vec![("root(uid=0)", false)],
         };
@@ -686,7 +696,9 @@ async fn spawn_android_session_once(
                         | ControlCommand::StartRgba { width, height, .. } => {
                             *active_dims_writer.lock().unwrap() = (*width, *height);
                         }
-                        ControlCommand::RequestKeyframe | ControlCommand::Stop => {}
+                        ControlCommand::RequestKeyframe
+                        | ControlCommand::SetCursor { .. }
+                        | ControlCommand::Stop => {}
                     }
                     let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
                     let hdr = FrameHeader {

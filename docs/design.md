@@ -203,7 +203,7 @@ flowchart LR
      - 自定义 `.rdp`（`desktopwidth:i:496`、`desktopheight:i:1072` 或 `864×1920` 配 `smart sizing:i:1`）：`ox = 0, oy = 0`，全窗口铺满无黑边。
 
 2. **可配置画布模式（`canvas_mode`）与无重叠多 Surface DXVA 直通合成管线**：
-   - **`canvas_mode = "client"`（默认，客户端全屏画布居中）**：采纳客户端请求的 `(desktopW, desktopH)`（如 `2560×1440`）。由于 Windows `mstscax.dll` 的 DXVA H.264 硬解直接渲染至已映射 `Surface` 的 DirectComposition 硬件交换链（不回写 2D `SurfaceToSurface` 位图平面），且单个小于显示器尺寸的已映射 `Surface` 会被拉伸铺满整个显示器，服务端按 `MS-RDPEGFX 3.3.5.15` 采用**无重叠分块多 Surface 直通拓扑**：
+   - **`canvas_mode = "client"`（默认，客户端全屏/窗口画布居中）**：采纳客户端请求的 `(desktopW, desktopH)`（如 `2560×1440`），并接入 `MS-RDPEDISP` `DisplayControlMonitorLayout`（客户端拖动调整窗口大小时采用 **280ms 尾部稳定防抖**，拖动期间不销毁重建 `ResetGraphics`/`MediaCodec` 彻底杜绝频繁闪烁；停稳后自动更新视口偏移并同步鼠标坐标，若视频流尺寸未变则直接重放 IDR 零中断刷新）。由于 Windows `mstscax.dll` 的 DXVA H.264 硬解直接渲染至已映射 `Surface` 的 DirectComposition 硬件交换链（不回写 2D `SurfaceToSurface` 位图平面），且单个小于显示器尺寸的已映射 `Surface` 会被拉伸铺满整个显示器，服务端按 `MS-RDPEGFX 3.3.5.15` 采用**无重叠分块多 Surface 直通拓扑**：
      - 将黑边区域切分为最多 4 块互不重叠的边缘 `Surface`（左右竖边 / 上下横边）映射至对应输出坐标并执行一次 `SolidFill(BLACK)`；
      - 将 `(W_vid, H_vid)` 的 `video_surface` **直接映射**至居中输出坐标 `MapSurfaceToOutput(ox, oy)` 并直接投递 `WireToSurface1(AVC420)`，既保留客户端 DXVA 硬件零拷贝直显，又确保 1:1 原始比例绝不拉伸；
    - **`canvas_mode = "device"`（贴合手机原始比例零黑边窗口）**：开启 `MS-RDPEDISP`（`Microsoft::Windows::RDS::DisplayControl`）动态显示控制通道，按手机当前方向与对齐步长通过 `ResetGraphics(W_vid, H_vid)` + `GraphicsResize` 将远程桌面直接调整为手机比例（单层 `video_surface` 1:1 映射于 `(0, 0)`，旋转时无缝动态切换远程桌面宽高）。
@@ -239,15 +239,15 @@ stateDiagram-v2
 
 2. **统一 `InputBackend` 抽象**：
    - **主实现 `InputManagerBackend`（经 IPC 发给 `helper`）**：
-     - 指针：构造 `MotionEvent(SOURCE_MOUSE)`，准确映射 `ACTION_HOVER_MOVE`、`ACTION_DOWN/MOVE/UP`、`BUTTON_PRIMARY/SECONDARY/TERTIARY`、`ACTION_SCROLL`（`AXIS_VSCROLL` / `AXIS_HSCROLL`）；
+     - 指针：左键按下/按住拖拽采用 `SOURCE_TOUCHSCREEN`（`TOOL_TYPE_FINGER`，`ACTION_DOWN/MOVE/UP`）100% 兼容桌面翻页、下拉状态栏与全部触控 App；悬停与滚轮采用 `SOURCE_MOUSE`（`ACTION_HOVER_ENTER/MOVE/EXIT` 与 `ACTION_SCROLL`），右键/中键严格遵循 Android 13~16 `InputDispatcher` 校验规范仅在 `ACTION_BUTTON_PRESS/RELEASE` 携带 `actionButton`；
      - 键盘与可配置“三大金刚”快捷键：RDP Set 1 扫描码 → Android `KeyEvent` keycode；内置通用快捷键解析器（`HotkeySet`，支持 `Ctrl`/`Alt`/`Shift`/`Win` 任意组合与 `|` 多别名，如 `shortcut_back = "Esc"`、`shortcut_home = "Win|Ctrl+Alt+H"`、`shortcut_recents = "Menu|Ctrl+Alt+Tab"`、`rotation_shortcut = "Ctrl+Alt+Shift+R"`，设为 `none` 时放行原始按键如 `KEYCODE_ESCAPE`），支持通过 `SIGHUP` / `--reload` 在线热更新；
      - 文本：支持 `FASTPATH_INPUT_EVENT_UNICODE` 注入字符/中文文本。
    - **回退实现 `UinputBackend`（`rdpsd` 直接操作 `/dev/uinput`）**：
      - 创建三类能力：标准 `EV_KEY` 键盘 + `INPUT_PROP_DIRECT` 绝对触控设备（`ABS_X: 0..physW`, `ABS_Y: 0..physH`, `BTN_TOUCH`，旋转时按 `rotation` 将逻辑坐标逆变换回物理竖屏轴向）+ 独立 `EV_REL(REL_WHEEL)` 滚轮设备。
      - 当 `input_backend = auto` 时，先探活 `InputManager.injectInputEvent`（在部分 MIUI/HyperOS 上可能抛 `SecurityException`），失败则自动降级至 `uinput`。
 
-3. **本地零延迟硬件光标与防粘键**：
-   - 会话建立后下发 `DefaultPointer` 启用客户端本机 0ms 硬件光标（彻底消除远端编码光标 30~60ms 拖影滞后，且由于 `InputManager.injectInputEvent` 不触发内核物理外设光标精灵，天然无双光标），同时 Android 侧持续注入 `SOURCE_MOUSE` `ACTION_HOVER_MOVE` 保留按钮/网页原生 Hover 悬停高亮。
+3. **可配置双端光标（`client_cursor` + `android_cursor`）与防粘键**：
+   - 支持独立配置客户端本机 0ms 硬件光标（`client_cursor = true|false` → `DefaultPointer` / `HidePointer`）与 Android 屏幕内 SurfaceFlinger GPU 合成原生箭头光标图层（`android_cursor = true|false` → `CursorOverlay` `TYPE_SECURE_SYSTEM_OVERLAY` + `PRIVATE_FLAG_TRUSTED_OVERLAY` + `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`，精准锚定于实际注入坐标 `(ax, ay)` 并在按住拖拽时显示触控光环），可通过 `--set-android-cursor` / `--set-client-cursor` + `--reload` 在线热切换。
    - 维护 `pressed_keys: HashSet<Scancode>`；命中服务端快捷键拦截（如 `Ctrl+Alt+Shift+R` / 三大金刚）或会话退出时，立即遍历补发全部 `KEY_UP`，彻底杜绝粘键。
 
 ## 6. 关键流程时序

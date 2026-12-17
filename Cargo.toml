@@ -21,6 +21,7 @@ async-trait = "0.1"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 ipnet = { version = "2.10", features = ["serde"] }
+ironrdp-displaycontrol = { version = "0.11", default-features = false }
 ironrdp-dvc = { version = "0.10", default-features = false }
 ironrdp-egfx = { version = "0.5", default-features = false }
 ironrdp-pdu = { version = "0.11", default-features = false }

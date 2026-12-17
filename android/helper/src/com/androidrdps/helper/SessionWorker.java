@@ -36,6 +36,7 @@ public final class SessionWorker {
 
     private static final int FIXED_TO_USER_ROTATION_DEFAULT = 0;
     private static final int FIXED_TO_USER_ROTATION_ENABLED = 2;
+    private static final int BUTTON_PRIMARY = 1;
 
     private final Object writeLock = new Object();
     private final Object rotationLock = new Object();
@@ -44,10 +45,17 @@ public final class SessionWorker {
 
     private OutputStream out;
     private InputBridge inputBridge;
+    private CursorOverlay cursorOverlay;
     private volatile DisplayCapture.DisplaySnapshot currentDisplay;
     private Thread captureThread;
     private volatile AvcEncoder.StreamingSession activeAvcSession;
-    private long mouseDownTime = 0L;
+    private boolean touchDragging = false;
+    private long touchDownTime = 0L;
+    private int lastTouchX = 0;
+    private int lastTouchY = 0;
+    private int activeSecondaryButtons = 0;
+    private long secondaryDownTime = 0L;
+    private boolean hovering = false;
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
     private int initialRotation = 0;
@@ -68,6 +76,7 @@ public final class SessionWorker {
 
         currentDisplay = DisplayCapture.queryDefaultDisplay();
         this.out = outStream;
+        cursorOverlay = new CursorOverlay(currentDisplay.densityDpi, true);
 
         try {
             sendDisplayInfoEvent(currentDisplay);
@@ -104,6 +113,10 @@ public final class SessionWorker {
             }
         } finally {
             running.set(false);
+            cancelActiveTouchIfNeeded();
+            if (cursorOverlay != null) {
+                cursorOverlay.close();
+            }
             stopCapture();
             restoreRotationIfNeeded();
         }
@@ -146,6 +159,11 @@ public final class SessionWorker {
             int h = extractJsonInt(json, "height", 1280);
             int fps = extractJsonInt(json, "fps", 10);
             startRgbaCapture(w, h, Math.max(1, Math.min(30, fps)));
+        } else if ("set_cursor".equals(cmd)) {
+            boolean visible = extractJsonBool(json, "visible");
+            if (cursorOverlay != null) {
+                cursorOverlay.setEnabled(visible);
+            }
         } else if ("stop".equals(cmd)) {
             stopCapture();
         }
@@ -383,27 +401,151 @@ public final class SessionWorker {
         int vscroll = extractJsonInt(json, "vscroll", 0);
         int hscroll = extractJsonInt(json, "hscroll", 0);
 
-        long now = SystemClock.uptimeMillis();
-        int action;
-        if ("down".equals(op)) {
-            if (mouseDownTime == 0L) {
-                mouseDownTime = now;
-            }
-            action = MotionEvent.ACTION_DOWN;
-        } else if ("up".equals(op)) {
-            action = MotionEvent.ACTION_UP;
-        } else if ("move".equals(op)) {
-            action = buttons != 0 ? MotionEvent.ACTION_MOVE : MotionEvent.ACTION_HOVER_MOVE;
-        } else if ("scroll".equals(op)) {
-            action = MotionEvent.ACTION_SCROLL;
-        } else {
-            action = MotionEvent.ACTION_HOVER_MOVE;
+        if (cursorOverlay != null) {
+            cursorOverlay.updatePosition(x, y, buttons != 0);
         }
 
-        long downTime = (buttons != 0 || action == MotionEvent.ACTION_UP) && mouseDownTime != 0L
-                ? mouseDownTime
-                : now;
+        long now = SystemClock.uptimeMillis();
 
+        if ("down".equals(op)) {
+            if (actionBtn == BUTTON_PRIMARY) {
+                if (hovering) {
+                    injectMouseMotion(now, now, MotionEvent.ACTION_HOVER_EXIT, x, y, 0, 0, 0, 0);
+                    hovering = false;
+                }
+                touchDownTime = now;
+                touchDragging = true;
+                lastTouchX = x;
+                lastTouchY = y;
+                injectTouchMotion(touchDownTime, now, MotionEvent.ACTION_DOWN, x, y, 1.0f);
+            } else if (actionBtn != 0) {
+                if (hovering) {
+                    injectMouseMotion(now, now, MotionEvent.ACTION_HOVER_EXIT, x, y, 0, 0, 0, 0);
+                    hovering = false;
+                }
+                int prev = activeSecondaryButtons;
+                activeSecondaryButtons |= actionBtn;
+                if (prev == 0) {
+                    secondaryDownTime = now;
+                    // NOTE: Android 13-16 InputDispatcher strictly forbids `actionButton != 0`
+                    // on ACTION_DOWN/ACTION_UP; `actionButton` is valid ONLY on ACTION_BUTTON_PRESS/RELEASE!
+                    injectMouseMotion(
+                            secondaryDownTime, now, MotionEvent.ACTION_DOWN, x, y, activeSecondaryButtons, 0, 0, 0);
+                }
+                injectMouseMotion(
+                        secondaryDownTime,
+                        now,
+                        MotionEvent.ACTION_BUTTON_PRESS,
+                        x,
+                        y,
+                        activeSecondaryButtons,
+                        actionBtn,
+                        0,
+                        0);
+            }
+        } else if ("move".equals(op)) {
+            if (touchDragging) {
+                lastTouchX = x;
+                lastTouchY = y;
+                injectTouchMotion(touchDownTime, now, MotionEvent.ACTION_MOVE, x, y, 1.0f);
+            } else if (activeSecondaryButtons != 0) {
+                injectMouseMotion(
+                        secondaryDownTime, now, MotionEvent.ACTION_MOVE, x, y, activeSecondaryButtons, 0, 0, 0);
+            } else {
+                if (!hovering) {
+                    injectMouseMotion(now, now, MotionEvent.ACTION_HOVER_ENTER, x, y, 0, 0, 0, 0);
+                    hovering = true;
+                }
+                injectMouseMotion(now, now, MotionEvent.ACTION_HOVER_MOVE, x, y, 0, 0, 0, 0);
+            }
+        } else if ("up".equals(op)) {
+            if (actionBtn == BUTTON_PRIMARY) {
+                if (touchDragging) {
+                    injectTouchMotion(touchDownTime, now, MotionEvent.ACTION_UP, x, y, 0.0f);
+                    touchDragging = false;
+                    touchDownTime = 0L;
+                }
+            } else if (actionBtn != 0 && (activeSecondaryButtons & actionBtn) != 0) {
+                activeSecondaryButtons &= ~actionBtn;
+                injectMouseMotion(
+                        secondaryDownTime,
+                        now,
+                        MotionEvent.ACTION_BUTTON_RELEASE,
+                        x,
+                        y,
+                        activeSecondaryButtons,
+                        actionBtn,
+                        0,
+                        0);
+                if (activeSecondaryButtons == 0) {
+                    injectMouseMotion(secondaryDownTime, now, MotionEvent.ACTION_UP, x, y, 0, 0, 0, 0);
+                    secondaryDownTime = 0L;
+                }
+            }
+        } else if ("scroll".equals(op)) {
+            injectMouseMotion(
+                    now, now, MotionEvent.ACTION_SCROLL, x, y, activeSecondaryButtons, 0, vscroll, hscroll);
+        }
+    }
+
+    private void cancelActiveTouchIfNeeded() {
+        if (touchDragging && inputBridge != null) {
+            try {
+                long now = SystemClock.uptimeMillis();
+                injectTouchMotion(touchDownTime, now, MotionEvent.ACTION_CANCEL, lastTouchX, lastTouchY, 0.0f);
+            } catch (Throwable ignored) {
+            }
+            touchDragging = false;
+            touchDownTime = 0L;
+        }
+    }
+
+    private void injectTouchMotion(
+            long downTime, long eventTime, int action, int x, int y, float pressure) throws Exception {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = pressure;
+        coords[0].size = 1.0f;
+
+        MotionEvent ev = MotionEvent.obtain(
+                downTime,
+                eventTime,
+                action,
+                1,
+                props,
+                coords,
+                0,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                0);
+        try {
+            inputBridge.inject(ev);
+        } finally {
+            ev.recycle();
+        }
+    }
+
+    private void injectMouseMotion(
+            long downTime,
+            long eventTime,
+            int action,
+            int x,
+            int y,
+            int buttonState,
+            int actionButton,
+            int vscroll,
+            int hscroll) throws Exception {
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
         props[0] = new MotionEvent.PointerProperties();
         props[0].id = 0;
@@ -413,7 +555,7 @@ public final class SessionWorker {
         coords[0] = new MotionEvent.PointerCoords();
         coords[0].x = x;
         coords[0].y = y;
-        coords[0].pressure = buttons != 0 ? 1.0f : 0.0f;
+        coords[0].pressure = buttonState != 0 ? 1.0f : 0.0f;
         coords[0].size = 1.0f;
         if (action == MotionEvent.ACTION_SCROLL) {
             coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll / 120.0f);
@@ -422,13 +564,13 @@ public final class SessionWorker {
 
         MotionEvent ev = MotionEvent.obtain(
                 downTime,
-                now,
+                eventTime,
                 action,
                 1,
                 props,
                 coords,
                 0,
-                buttons,
+                buttonState,
                 1.0f,
                 1.0f,
                 0,
@@ -436,20 +578,19 @@ public final class SessionWorker {
                 InputDevice.SOURCE_MOUSE,
                 0);
         try {
-            if (actionBtn != 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP)) {
+            if (actionButton != 0
+                    && (action == MotionEvent.ACTION_BUTTON_PRESS
+                            || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
                 try {
                     Method setActionBtn = MotionEvent.class.getDeclaredMethod("setActionButton", int.class);
                     setActionBtn.setAccessible(true);
-                    setActionBtn.invoke(ev, actionBtn);
+                    setActionBtn.invoke(ev, actionButton);
                 } catch (Throwable ignored) {
                 }
             }
             inputBridge.inject(ev);
         } finally {
             ev.recycle();
-            if (action == MotionEvent.ACTION_UP && buttons == 0) {
-                mouseDownTime = 0L;
-            }
         }
     }
 

@@ -69,6 +69,14 @@ struct Cli {
     #[arg(long)]
     set_canvas_mode: Option<String>,
 
+    /// Enable or disable the Android in-stream cursor overlay (`true` or `false`).
+    #[arg(long)]
+    set_android_cursor: Option<bool>,
+
+    /// Enable or disable the local RDP client cursor (`true` or `false`).
+    #[arg(long)]
+    set_client_cursor: Option<bool>,
+
     /// Print TLS certificate SHA-256 and SHA-1 fingerprints (generating cert if missing).
     #[arg(long)]
     fingerprint: bool,
@@ -123,6 +131,12 @@ async fn main() -> Result<()> {
         if let Some(mode_raw) = &cli.set_canvas_mode {
             cfg.canvas_mode = parse_canvas_mode_arg(mode_raw)?;
         }
+        if let Some(ac) = cli.set_android_cursor {
+            cfg.android_cursor = ac;
+        }
+        if let Some(cc) = cli.set_client_cursor {
+            cfg.client_cursor = cc;
+        }
         cfg.save_atomic_0600(&cli.config)?;
         println!(
             "Credentials updated for user '{}' in {}",
@@ -132,13 +146,26 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let Some(mode_raw) = &cli.set_canvas_mode {
+    if cli.set_canvas_mode.is_some()
+        || cli.set_android_cursor.is_some()
+        || cli.set_client_cursor.is_some()
+    {
         let mut cfg = RdpsConfig::load_or_default(&cli.config)?;
-        cfg.canvas_mode = parse_canvas_mode_arg(mode_raw)?;
+        if let Some(mode_raw) = &cli.set_canvas_mode {
+            cfg.canvas_mode = parse_canvas_mode_arg(mode_raw)?;
+        }
+        if let Some(ac) = cli.set_android_cursor {
+            cfg.android_cursor = ac;
+        }
+        if let Some(cc) = cli.set_client_cursor {
+            cfg.client_cursor = cc;
+        }
         cfg.save_atomic_0600(&cli.config)?;
         println!(
-            "Updated canvas_mode = {:?} in {}",
+            "Updated config (canvas_mode={:?}, android_cursor={}, client_cursor={}) in {}",
             cfg.canvas_mode,
+            cfg.android_cursor,
+            cfg.client_cursor,
             cli.config.display()
         );
         return Ok(());
@@ -645,6 +672,8 @@ fn print_daemon_status(cli: &Cli) -> Result<()> {
             "port": cfg.port,
             "username": cfg.username,
             "canvas_mode": cfg.canvas_mode,
+            "android_cursor": cfg.android_cursor,
+            "client_cursor": cfg.client_cursor,
             "mouse_back_button": cfg.mouse_back_button,
             "shortcut_back": cfg.shortcut_back,
             "shortcut_home": cfg.shortcut_home,
@@ -667,6 +696,10 @@ fn print_daemon_status(cli: &Cli) -> Result<()> {
         println!("Listen      : {}:{}", cfg.bind_addr, cfg.port);
         println!("Username    : {} (configured={creds_ok})", cfg.username);
         println!("Canvas Mode : {:?}", cfg.canvas_mode);
+        println!(
+            "Cursors     : android_cursor={}, client_cursor={}",
+            cfg.android_cursor, cfg.client_cursor
+        );
         println!(
             "Shortcuts   : Back='{}', Home='{}', Recents='{}', Rotate='{}'",
             cfg.shortcut_back, cfg.shortcut_home, cfg.shortcut_recents, cfg.rotation_shortcut

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_egfx::server::FrameSubmissionError;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, ConnectionPolicy, Credentials, DesktopSize,
     DisplayContext, DisplayUpdate, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent,
@@ -34,6 +36,7 @@ use crate::guard::{ConnectionGuard, DEFAULT_HANDSHAKE_CONCURRENCY};
 use crate::tls::ServerTlsIdentity;
 
 const DEFAULT_MAX_FRAMES_IN_FLIGHT: u32 = 10;
+const LAYOUT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(280);
 
 const ANDROID_META_SHIFT_ON: i32 = 0x01;
 const ANDROID_META_ALT_ON: i32 = 0x02;
@@ -50,6 +53,7 @@ const ANDROID_BUTTON_FORWARD: i32 = 16;
 pub struct LiveReloadHandle {
     server_handle: RdpServerHandle,
     shared: Arc<Mutex<ActiveSessionState>>,
+    cursor_tx: Arc<watch::Sender<(bool, bool)>>,
 }
 
 impl LiveReloadHandle {
@@ -59,6 +63,8 @@ impl LiveReloadHandle {
         {
             let mut st = self.shared.lock().unwrap();
             st.shortcuts = shortcuts;
+            st.android_cursor = cfg.android_cursor;
+            st.client_cursor = cfg.client_cursor;
             st.mouse_back_button = cfg.mouse_back_button;
             st.canvas_mode = cfg.canvas_mode;
             st.fps = cfg.fps.clamp(1, 120);
@@ -67,6 +73,7 @@ impl LiveReloadHandle {
             st.keyframe_interval_s = cfg.keyframe_interval_s.clamp(1, 60);
             st.allow_software_encoder = cfg.allow_software_encoder;
         }
+        let _ = self.cursor_tx.send((cfg.android_cursor, cfg.client_cursor));
 
         if cfg.is_credentials_configured() {
             let strict_domain = cfg
@@ -110,8 +117,14 @@ pub fn build_rdp_server(
     }
 
     let shortcuts = parse_shortcuts_from_config(cfg)?;
+    let (cursor_tx, _) = watch::channel((cfg.android_cursor, cfg.client_cursor));
+    let cursor_tx = Arc::new(cursor_tx);
+    let (layout_tx, _) = watch::channel::<Option<DesktopSize>>(None);
+    let (redraw_tx, _) = watch::channel::<u64>(0);
     let shared = Arc::new(Mutex::new(ActiveSessionState {
         shortcuts,
+        android_cursor: cfg.android_cursor,
+        client_cursor: cfg.client_cursor,
         mouse_back_button: cfg.mouse_back_button,
         canvas_mode: cfg.canvas_mode,
         fps: cfg.fps.clamp(1, 120),
@@ -139,6 +152,9 @@ pub fn build_rdp_server(
             shared: shared.clone(),
             source,
             egfx_hub: egfx_hub.clone(),
+            cursor_tx: cursor_tx.clone(),
+            layout_tx: Arc::new(layout_tx),
+            redraw_tx: Arc::new(redraw_tx),
             client_max_bounds: DesktopSize {
                 width: 1280,
                 height: 720,
@@ -186,6 +202,7 @@ pub fn build_rdp_server(
     let reload_handle = LiveReloadHandle {
         server_handle: server.handle().clone(),
         shared,
+        cursor_tx,
     };
 
     Ok((server, reload_handle))
@@ -193,6 +210,8 @@ pub fn build_rdp_server(
 
 struct ActiveSessionState {
     shortcuts: ShortcutBindings,
+    android_cursor: bool,
+    client_cursor: bool,
     mouse_back_button: bool,
     canvas_mode: CanvasMode,
     fps: u32,
@@ -221,6 +240,8 @@ impl Default for ActiveSessionState {
     fn default() -> Self {
         Self {
             shortcuts: ShortcutBindings::default(),
+            android_cursor: true,
+            client_cursor: true,
             mouse_back_button: true,
             canvas_mode: CanvasMode::Client,
             fps: 30,
@@ -408,6 +429,9 @@ struct AndroidRdpDisplay {
     shared: Arc<Mutex<ActiveSessionState>>,
     source: SessionSourceConfig,
     egfx_hub: EgfxSignalHub,
+    cursor_tx: Arc<watch::Sender<(bool, bool)>>,
+    layout_tx: Arc<watch::Sender<Option<DesktopSize>>>,
+    redraw_tx: Arc<watch::Sender<u64>>,
     client_max_bounds: DesktopSize,
     desktop_size: DesktopSize,
     prepared_bridge: Option<SessionBridge>,
@@ -478,18 +502,59 @@ impl RdpServerDisplay for AndroidRdpDisplay {
 
     async fn offers_display_control(&mut self) -> bool {
         // Required by MS-RDPEDISP 1.3 / MS-RDPEGFX 3.3.5.14 so Windows `mstsc.exe` accepts
-        // `ResetGraphics` dimensions differing from `DemandActive` (e.g. `CanvasMode::Device`).
+        // `ResetGraphics` dimensions differing from `DemandActive` and sends dynamic window
+        // layout updates (`request_layout`) when the user resizes the client window.
         true
+    }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        let (raw_w, raw_h) = layout.desktop_size();
+        if raw_w == 0 || raw_h == 0 {
+            return;
+        }
+        let requested = DesktopSize {
+            width: (raw_w as u16).clamp(256, 4096),
+            height: (raw_h as u16).clamp(256, 4096),
+        };
+        self.client_max_bounds = requested;
+        let canvas_mode = self.shared.lock().unwrap().canvas_mode;
+        if canvas_mode == CanvasMode::Client {
+            let _ = self.layout_tx.send(Some(requested));
+        }
+    }
+
+    fn request_redraw(&mut self, _area: InclusiveRectangle) {
+        let next = self.redraw_tx.borrow().wrapping_add(1);
+        let _ = self.redraw_tx.send(next);
     }
 
     async fn updates(
         &mut self,
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        let (canvas_mode, fps, bitrate_kbps, max_long_edge, keyframe_interval_s, allow_sw) = {
+        let _ = self.layout_tx.send(None);
+        let mut layout_rx = self.layout_tx.subscribe();
+        let _ = layout_rx.borrow_and_update();
+        let mut redraw_rx = self.redraw_tx.subscribe();
+        let _ = redraw_rx.borrow_and_update();
+        let mut cursor_rx = self.cursor_tx.subscribe();
+        let _ = cursor_rx.borrow_and_update();
+
+        let (
+            canvas_mode,
+            android_cursor,
+            client_cursor,
+            fps,
+            bitrate_kbps,
+            max_long_edge,
+            keyframe_interval_s,
+            allow_sw,
+        ) = {
             let st = self.shared.lock().unwrap();
             (
                 st.canvas_mode,
+                st.android_cursor,
+                st.client_cursor,
                 st.fps,
                 st.bitrate_kbps,
                 st.max_long_edge,
@@ -529,9 +594,12 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         );
 
         let mut pending = VecDeque::with_capacity(2);
-        // Use crisp 0ms local hardware cursor on the RDP client while still injecting
-        // Android `SOURCE_MOUSE` `ACTION_HOVER_MOVE` hover highlights (zero double-cursor).
-        pending.push_back(DisplayUpdate::DefaultPointer);
+        pending.push_back(if client_cursor {
+            DisplayUpdate::DefaultPointer
+        } else {
+            DisplayUpdate::HidePointer
+        });
+        bridge.set_android_cursor(android_cursor);
 
         let mode = if let Some(gfx_handle) = ctx.gfx_handle {
             bridge
@@ -599,6 +667,12 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             max_long_edge,
             keyframe_interval_s,
             allow_sw,
+            layout_rx,
+            pending_layout: None,
+            redraw_rx,
+            cursor_rx,
+            active_android_cursor: android_cursor,
+            active_client_cursor: client_cursor,
             mode,
             pending,
         }))
@@ -634,6 +708,12 @@ struct AndroidDisplayUpdates {
     max_long_edge: u32,
     keyframe_interval_s: u32,
     allow_sw: bool,
+    layout_rx: watch::Receiver<Option<DesktopSize>>,
+    pending_layout: Option<(DesktopSize, tokio::time::Instant)>,
+    redraw_rx: watch::Receiver<u64>,
+    cursor_rx: watch::Receiver<(bool, bool)>,
+    active_android_cursor: bool,
+    active_client_cursor: bool,
     mode: StreamingMode,
     pending: VecDeque<DisplayUpdate>,
 }
@@ -671,6 +751,82 @@ impl AndroidDisplayUpdates {
             } else {
                 self.bridge.request_keyframe();
             }
+        }
+    }
+
+    fn apply_debounced_client_resize(&mut self, new_desktop: DesktopSize) -> Option<DisplayUpdate> {
+        self.client_max_bounds = new_desktop;
+        if self.canvas_mode != CanvasMode::Client || new_desktop == self.desktop_size {
+            return None;
+        }
+
+        let cur_disp = self
+            .shared
+            .lock()
+            .unwrap()
+            .display_info
+            .unwrap_or(self.bridge.initial_display);
+        let old_vp = self.viewport;
+        let new_vp = compute_safe_viewport(new_desktop, cur_disp, self.max_long_edge);
+        self.desktop_size = new_desktop;
+        self.viewport = new_vp;
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.viewport = Some(new_vp);
+        }
+
+        tracing::info!(
+            canvas_w = new_vp.desktop_w,
+            canvas_h = new_vp.desktop_h,
+            video_w = new_vp.video_w,
+            video_h = new_vp.video_h,
+            origin_x = new_vp.origin_x,
+            origin_y = new_vp.origin_y,
+            same_video_dims =
+                (new_vp.video_w == old_vp.video_w && new_vp.video_h == old_vp.video_h),
+            "applied settled client window resize (MS-RDPEDISP)"
+        );
+
+        match &mut self.mode {
+            StreamingMode::EgfxAvc420(egfx) => {
+                egfx.gop_gate.on_reset_or_rotate();
+                egfx.expected_seq = None;
+                egfx.topology =
+                    configure_egfx_viewport_surface(&egfx.gfx_handle, &self.egfx_hub, new_vp);
+
+                if new_vp.video_w == old_vp.video_w && new_vp.video_h == old_vp.video_h {
+                    // Video dimensions unchanged (e.g. horizontal pillarbox margin resize):
+                    // skip MediaCodec restart altogether and replay cached IDR + live keyframe!
+                    if let Some(idr) = egfx.cached_idr.clone()
+                        && idr.width == new_vp.video_w
+                        && idr.height == new_vp.video_h
+                    {
+                        dispatch_avc_packet_to_egfx(
+                            egfx,
+                            &self.egfx_hub,
+                            &self.bridge,
+                            &idr,
+                            false,
+                        );
+                        egfx.expected_seq = Some(idr.seq.wrapping_add(1));
+                        egfx.gop_gate.on_sequence_gap();
+                    }
+                    self.bridge.request_keyframe();
+                } else {
+                    egfx.cached_idr = None;
+                    egfx.last_seen_seq = None;
+                    self.bridge.request_avc(
+                        new_vp.video_w,
+                        new_vp.video_h,
+                        self.fps,
+                        self.bitrate_kbps,
+                        self.keyframe_interval_s,
+                        self.allow_sw,
+                    );
+                }
+                Some(DisplayUpdate::GraphicsResize(new_desktop))
+            }
+            StreamingMode::LegacyRgba => Some(DisplayUpdate::Resize(new_desktop)),
         }
     }
 }
@@ -754,9 +910,14 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
             enum SelectOutcome {
                 EgfxReadyChanged,
                 EgfxDeclined,
+                LayoutChanged(Option<DesktopSize>),
+                LayoutDebounced(DesktopSize),
+                RedrawRequested,
+                CursorConfigChanged((bool, bool)),
                 Bridge(Option<SessionEvent>),
             }
 
+            let pending_layout = self.pending_layout;
             let outcome = match &mut self.mode {
                 StreamingMode::EgfxAvc420(egfx) => {
                     tokio::select! {
@@ -775,15 +936,92 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                                 continue;
                             }
                         }
+                        Ok(()) = self.cursor_rx.changed() => {
+                            let pair = *self.cursor_rx.borrow_and_update();
+                            SelectOutcome::CursorConfigChanged(pair)
+                        }
+                        Ok(()) = self.layout_rx.changed() => {
+                            let sz = *self.layout_rx.borrow_and_update();
+                            SelectOutcome::LayoutChanged(sz)
+                        }
+                        () = async {
+                            match pending_layout {
+                                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let (sz, _) = pending_layout.unwrap();
+                            SelectOutcome::LayoutDebounced(sz)
+                        }
+                        Ok(()) = self.redraw_rx.changed() => {
+                            let _ = *self.redraw_rx.borrow_and_update();
+                            SelectOutcome::RedrawRequested
+                        }
                         ev = self.bridge.next_event() => SelectOutcome::Bridge(ev),
                     }
                 }
-                StreamingMode::LegacyRgba => SelectOutcome::Bridge(self.bridge.next_event().await),
+                StreamingMode::LegacyRgba => {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = self.cursor_rx.changed() => {
+                            let pair = *self.cursor_rx.borrow_and_update();
+                            SelectOutcome::CursorConfigChanged(pair)
+                        }
+                        Ok(()) = self.layout_rx.changed() => {
+                            let sz = *self.layout_rx.borrow_and_update();
+                            SelectOutcome::LayoutChanged(sz)
+                        }
+                        () = async {
+                            match pending_layout {
+                                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let (sz, _) = pending_layout.unwrap();
+                            SelectOutcome::LayoutDebounced(sz)
+                        }
+                        ev = self.bridge.next_event() => SelectOutcome::Bridge(ev),
+                    }
+                }
             };
 
             match outcome {
                 SelectOutcome::EgfxReadyChanged => {
                     self.try_activate_egfx_surface();
+                }
+                SelectOutcome::LayoutChanged(maybe_sz) => {
+                    if let Some(sz) = maybe_sz {
+                        if sz == self.desktop_size {
+                            self.pending_layout = None;
+                        } else {
+                            self.pending_layout =
+                                Some((sz, tokio::time::Instant::now() + LAYOUT_RESIZE_DEBOUNCE));
+                        }
+                    }
+                }
+                SelectOutcome::LayoutDebounced(sz) => {
+                    self.pending_layout = None;
+                    if let Some(up) = self.apply_debounced_client_resize(sz) {
+                        return Ok(Some(up));
+                    }
+                }
+                SelectOutcome::RedrawRequested => {
+                    let _ = self.redraw_rx.borrow_and_update();
+                    self.bridge.request_keyframe();
+                }
+                SelectOutcome::CursorConfigChanged((android_cur, client_cur)) => {
+                    if android_cur != self.active_android_cursor {
+                        self.active_android_cursor = android_cur;
+                        self.bridge.set_android_cursor(android_cur);
+                    }
+                    if client_cur != self.active_client_cursor {
+                        self.active_client_cursor = client_cur;
+                        return Ok(Some(if client_cur {
+                            DisplayUpdate::DefaultPointer
+                        } else {
+                            DisplayUpdate::HidePointer
+                        }));
+                    }
                 }
                 SelectOutcome::EgfxDeclined => {
                     tracing::warn!(
