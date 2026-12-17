@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
@@ -9,7 +10,8 @@ use rdps_common::{
     config::DEFAULT_CONFIG_PATH,
 };
 use rdps_input::probe_uinput;
-use rdps_video::run_helper_probe;
+use rdps_server::{ServerTlsIdentity, build_rdp_server};
+use rdps_video::{SessionSourceConfig, run_helper_probe};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,17 +44,29 @@ struct Cli {
     #[arg(long)]
     user: Option<String>,
 
+    /// Print TLS certificate SHA-256 and SHA-1 fingerprints (generating cert if missing).
+    #[arg(long)]
+    fingerprint: bool,
+
+    /// Export public TLS certificate (`cert.pem`) to the given path.
+    #[arg(long)]
+    export_cert: Option<PathBuf>,
+
     /// Run cross-ROM compatibility self-probe (capture, hardware H.264, input, rotation, power).
     #[arg(long)]
     probe: bool,
 
-    /// Emit JSON output (used with `--probe` for module WebUI consumption).
+    /// Emit JSON output (used with `--probe` or `--fingerprint`).
     #[arg(long)]
     json: bool,
 
     /// Allow software H.264 encoder fallback during `--probe` (useful on x86_64 emulators).
     #[arg(long)]
     allow_sw: bool,
+
+    /// Stream synthetic animated RGBA test frames instead of spawning `rdps-helper`.
+    #[arg(long)]
+    mock_source: bool,
 }
 
 #[tokio::main]
@@ -101,6 +115,36 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.fingerprint || cli.export_cert.is_some() {
+        let cfg = RdpsConfig::load_or_default(&cli.config)?;
+        let tls = ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key)?;
+        if let Some(dst) = &cli.export_cert {
+            std::fs::copy(&cfg.tls_cert, dst).with_context(|| {
+                format!(
+                    "failed to export {} -> {}",
+                    cfg.tls_cert.display(),
+                    dst.display()
+                )
+            })?;
+        }
+        if cli.fingerprint {
+            if cli.json {
+                let val = serde_json::json!({
+                    "cert_path": cfg.tls_cert,
+                    "generated_fresh": tls.generated_fresh,
+                    "sha256": tls.sha256_fingerprint,
+                    "sha1": tls.sha1_fingerprint,
+                });
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("Certificate : {}", cfg.tls_cert.display());
+                println!("SHA-256     : {}", tls.sha256_fingerprint);
+                println!("SHA-1       : {}", tls.sha1_fingerprint);
+            }
+        }
+        return Ok(());
+    }
+
     if cli.probe {
         let cfg = RdpsConfig::load_or_default(&cli.config).unwrap_or_default();
         let report = execute_probe(&cli, &cfg).await;
@@ -118,23 +162,91 @@ async fn main() -> Result<()> {
     if !cfg.is_credentials_configured() {
         tracing::warn!(
             config = %cli.config.display(),
-            "No credentials configured (username / nt_hash missing); staying in standby without binding TCP {}:{}",
+            "No credentials configured (username / nt_hash missing); staying in unconfigured standby without binding TCP {}:{}",
             cfg.bind_addr,
             cfg.port
         );
-    } else {
-        tracing::info!(
-            bind = %format!("{}:{}", cfg.bind_addr, cfg.port),
-            user = %cfg.username,
-            "rdpsd M0 daemon initialized (M1 RDP listener pending); waiting for shutdown signal"
-        );
+        wait_for_shutdown_signal().await?;
+        tracing::info!("Shutting down rdpsd cleanly from standby");
+        return Ok(());
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed waiting for shutdown signal")?;
+    let tls = ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key)?;
+    tracing::info!(
+        cert = %cfg.tls_cert.display(),
+        generated_fresh = tls.generated_fresh,
+        sha256 = %tls.sha256_fingerprint,
+        sha1 = %tls.sha1_fingerprint,
+        "Loaded TLS 1.2+ RSA-2048 server identity"
+    );
+
+    let bind_addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port)
+        .parse()
+        .with_context(|| format!("invalid bind address '{}:{}'", cfg.bind_addr, cfg.port))?;
+
+    let source = if cli.mock_source {
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: cfg.fps,
+        }
+    } else {
+        SessionSourceConfig::AndroidHelper {
+            helper_dex: resolve_helper_dex(cli.helper_dex.as_deref()),
+            uid_policy: cfg.helper_uid,
+            fps: cfg.fps,
+        }
+    };
+
+    let mut server = build_rdp_server(bind_addr, &cfg, tls, source)?;
+    let handle = server.handle().clone();
+
+    tracing::info!(
+        %bind_addr,
+        user = %cfg.username,
+        policy = ?cfg.single_client_policy,
+        mock_source = cli.mock_source,
+        "rdpsd listening for standard RDP connections (Hybrid TLS + CredSSP/NTLMv2 enforced)"
+    );
+
+    tokio::select! {
+        res = server.run() => {
+            if let Err(err) = res {
+                tracing::error!(error = %format!("{err:#}"), "RDP server exited with error");
+                return Err(anyhow::anyhow!("RDP server failed: {err}"));
+            }
+        }
+        sig = wait_for_shutdown_signal() => {
+            sig?;
+            tracing::info!("Shutdown signal received; stopping RDP server");
+            let _ = handle.quit("daemon shutdown signal");
+        }
+    }
+
     tracing::info!("Shutting down rdpsd cleanly");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("failed waiting for SIGINT")?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed waiting for Ctrl-C")
+    }
 }
 
 fn init_tracing(level: &str) {
@@ -170,6 +282,7 @@ fn resolve_helper_dex(explicit: Option<&Path>) -> PathBuf {
     let candidates = [
         "/data/adb/modules/rdpsd/bin/rdps-helper.dex",
         "/data/local/tmp/rdps-helper.dex",
+        "build/android/rdps-helper.dex",
         "rdps-helper.dex",
     ];
     for c in candidates {

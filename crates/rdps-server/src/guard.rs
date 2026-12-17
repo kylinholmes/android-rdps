@@ -104,7 +104,18 @@ impl ConnectionGuard {
         guard.order.retain(|&ip| ip != peer_ip);
     }
 
-    fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+    pub fn remaining_lockout_secs(&self, peer_ip: IpAddr, now: Instant) -> Option<u64> {
+        let guard = self.failures.lock().unwrap();
+        let entry = guard.map.get(&peer_ip)?;
+        let until = entry.banned_until?;
+        if until > now {
+            Some(until.duration_since(now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
         if self.allowed_cidrs.is_empty() {
             return true;
         }

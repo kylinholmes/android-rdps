@@ -4,6 +4,10 @@ import android.os.Build;
 import android.os.Looper;
 import android.os.Process;
 
+import java.io.BufferedOutputStream;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.util.List;
 
 public final class Main {
@@ -11,13 +15,33 @@ public final class Main {
 
     public static void main(String[] args) {
         boolean probeMode = false;
+        boolean sessionMode = false;
+        boolean stdioMode = false;
         boolean allowSoftwareEncoder = false;
-        for (String arg : args) {
+        String socketPath = null;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
             if ("--probe".equals(arg)) {
                 probeMode = true;
+            } else if ("--session".equals(arg)) {
+                sessionMode = true;
+            } else if ("--stdio".equals(arg)) {
+                stdioMode = true;
             } else if ("--allow-sw".equals(arg)) {
                 allowSoftwareEncoder = true;
+            } else if ("--socket".equals(arg) && i + 1 < args.length) {
+                socketPath = args[++i];
             }
+        }
+
+        FileInputStream stdioIn = null;
+        BufferedOutputStream stdioOut = null;
+        if (sessionMode && stdioMode) {
+            stdioIn = new FileInputStream(FileDescriptor.in);
+            stdioOut = new BufferedOutputStream(new FileOutputStream(FileDescriptor.out), 65536);
+            // Redirect System.out to stderr so incidental framework prints never pollute binary IPC on FD 1.
+            System.setOut(System.err);
         }
 
         if (Looper.getMainLooper() == null) {
@@ -31,7 +55,27 @@ public final class Main {
             return;
         }
 
-        System.err.println("rdps-helper: expected --probe (streaming session worker arrives in M2)");
+        if (sessionMode && stdioMode && stdioIn != null && stdioOut != null) {
+            try {
+                new SessionWorker().runStreams(stdioIn, stdioOut);
+            } catch (Throwable t) {
+                System.err.println("rdps-helper session failed: " + DisplayCapture.unwrapMessage(t));
+                System.exit(1);
+            }
+            return;
+        }
+
+        if (sessionMode && socketPath != null) {
+            try {
+                new SessionWorker().run(socketPath);
+            } catch (Throwable t) {
+                System.err.println("rdps-helper session failed: " + DisplayCapture.unwrapMessage(t));
+                System.exit(1);
+            }
+            return;
+        }
+
+        System.err.println("rdps-helper: expected --probe or --session (--stdio | --socket <path>)");
         System.exit(2);
     }
 

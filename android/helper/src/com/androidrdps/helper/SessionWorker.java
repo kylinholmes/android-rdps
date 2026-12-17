@@ -1,0 +1,423 @@
+package com.androidrdps.helper;
+
+import android.graphics.PixelFormat;
+import android.media.Image;
+import android.media.ImageReader;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+
+import java.io.EOFException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public final class SessionWorker {
+    private static final int IPC_MAGIC = 0x52445053; // "RDPS"
+    private static final short IPC_VERSION = 1;
+    private static final short MSG_CONTROL_JSON = 1;
+    private static final short MSG_EVENT_JSON = 2;
+    private static final short MSG_VIDEO_AU = 3;
+    private static final short MSG_INPUT_CMD = 4;
+    private static final int FLAG_RAW_RGBA = 1 << 4;
+
+    private final Object writeLock = new Object();
+    private final AtomicBoolean running = new AtomicBoolean(true);
+    private final AtomicBoolean captureRunning = new AtomicBoolean(false);
+
+    private OutputStream out;
+    private InputBridge inputBridge;
+    private DisplayCapture.DisplaySnapshot currentDisplay;
+    private Thread captureThread;
+    private long mouseDownTime = 0L;
+
+    public void run(String socketPath) throws Exception {
+        try (LocalSocket sock = new LocalSocket()) {
+            sock.connect(new LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM));
+            runStreams(sock.getInputStream(), sock.getOutputStream());
+        }
+    }
+
+    public void runStreams(InputStream in, OutputStream outStream) throws Exception {
+        try {
+            inputBridge = InputBridge.resolve();
+        } catch (Throwable ignored) {
+            inputBridge = null;
+        }
+
+        currentDisplay = DisplayCapture.queryDefaultDisplay();
+        this.out = outStream;
+
+        try {
+            sendDisplayInfoEvent(currentDisplay);
+
+            byte[] hdrBuf = new byte[24];
+            while (running.get()) {
+                try {
+                    readFully(in, hdrBuf, 0, 24);
+                } catch (EOFException eof) {
+                    break;
+                }
+                ByteBuffer bb = ByteBuffer.wrap(hdrBuf).order(ByteOrder.LITTLE_ENDIAN);
+                int magic = bb.getInt();
+                short ver = bb.getShort();
+                short msgType = bb.getShort();
+                bb.getLong(); // pts_us
+                bb.getInt();  // flags
+                int payloadLen = bb.getInt();
+
+                if (magic != IPC_MAGIC || ver != IPC_VERSION || payloadLen < 0 || payloadLen > 16 * 1024 * 1024) {
+                    throw new IllegalStateException("invalid IPC header from rdpsd");
+                }
+                byte[] payload = new byte[payloadLen];
+                if (payloadLen > 0) {
+                    readFully(in, payload, 0, payloadLen);
+                }
+                String json = new String(payload, StandardCharsets.UTF_8);
+
+                if (msgType == MSG_CONTROL_JSON) {
+                    handleControl(json);
+                } else if (msgType == MSG_INPUT_CMD) {
+                    handleInput(json);
+                }
+            }
+        } finally {
+            running.set(false);
+            stopCapture();
+        }
+    }
+
+    private void sendDisplayInfoEvent(DisplayCapture.DisplaySnapshot snap) throws Exception {
+        String json = new JsonWriter()
+                .beginObject()
+                .key("event").value("display_info")
+                .key("logical_width").value(snap.logicalWidth)
+                .key("logical_height").value(snap.logicalHeight)
+                .key("density_dpi").value(snap.densityDpi)
+                .key("rotation").value(snap.rotation)
+                .endObject()
+                .toString();
+        writeFrame(MSG_EVENT_JSON, 0L, 0, json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void handleControl(String json) {
+        String cmd = extractJsonString(json, "cmd");
+        if ("start_rgba".equals(cmd)) {
+            int w = extractJsonInt(json, "width", 576);
+            int h = extractJsonInt(json, "height", 1280);
+            int fps = extractJsonInt(json, "fps", 10);
+            startRgbaCapture(w, h, Math.max(1, Math.min(30, fps)));
+        } else if ("stop".equals(cmd)) {
+            stopCapture();
+        }
+    }
+
+    private void startRgbaCapture(final int width, final int height, final int fps) {
+        stopCapture();
+        captureRunning.set(true);
+        final DisplayCapture.DisplaySnapshot snap = currentDisplay;
+        captureThread = new Thread(() -> {
+            ImageReader reader = null;
+            DisplayCapture.CaptureHandle handle = null;
+            try {
+                reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
+                handle = DisplayCapture.openBestCapture("rdpsd-m1-rgba", snap, width, height, reader.getSurface());
+                long intervalMs = Math.max(33L, 1000L / fps);
+                byte[] tight = new byte[width * height * 4];
+
+                while (running.get() && captureRunning.get()) {
+                    long t0 = SystemClock.uptimeMillis();
+                    Image img = reader.acquireLatestImage();
+                    if (img != null) {
+                        try {
+                            Image.Plane plane = img.getPlanes()[0];
+                            ByteBuffer buf = plane.getBuffer();
+                            int pixelStride = plane.getPixelStride();
+                            int rowStride = plane.getRowStride();
+                            int rowBytes = width * 4;
+
+                            if (pixelStride == 4 && rowStride == rowBytes) {
+                                buf.position(0);
+                                buf.get(tight, 0, tight.length);
+                            } else {
+                                for (int y = 0; y < height; y++) {
+                                    buf.position(y * rowStride);
+                                    buf.get(tight, y * rowBytes, rowBytes);
+                                }
+                            }
+                            writeFrame(MSG_VIDEO_AU, SystemClock.uptimeMillis() * 1000L, FLAG_RAW_RGBA, tight);
+                        } finally {
+                            img.close();
+                        }
+                    }
+                    long elapsed = SystemClock.uptimeMillis() - t0;
+                    long sleep = intervalMs - elapsed;
+                    if (sleep > 5) {
+                        Thread.sleep(sleep);
+                    } else {
+                        Thread.sleep(5);
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("rdps-helper rgba capture error: " + DisplayCapture.unwrapMessage(t));
+            } finally {
+                if (handle != null) {
+                    handle.close();
+                }
+                if (reader != null) {
+                    reader.close();
+                }
+            }
+        }, "rdps-rgba-capture");
+        captureThread.setDaemon(true);
+        captureThread.start();
+    }
+
+    private void stopCapture() {
+        captureRunning.set(false);
+        Thread t = captureThread;
+        captureThread = null;
+        if (t != null) {
+            try {
+                t.join(1000);
+            } catch (InterruptedException ignored) {
+            }
+        }
+    }
+
+    private void handleInput(String json) {
+        if (inputBridge == null) {
+            return;
+        }
+        String type = extractJsonString(json, "type");
+        try {
+            if ("mouse".equals(type)) {
+                injectMouse(json);
+            } else if ("key".equals(type)) {
+                int keycode = extractJsonInt(json, "keycode", 0);
+                boolean down = extractJsonBool(json, "down");
+                int meta = extractJsonInt(json, "meta", 0);
+                if (keycode > 0) {
+                    long now = SystemClock.uptimeMillis();
+                    KeyEvent ev = new KeyEvent(
+                            now,
+                            now,
+                            down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
+                            keycode,
+                            0,
+                            meta,
+                            KeyCharacterMap.VIRTUAL_KEYBOARD,
+                            0,
+                            0,
+                            InputDevice.SOURCE_KEYBOARD);
+                    inputBridge.inject(ev);
+                }
+            } else if ("unicode".equals(type)) {
+                int cp = extractJsonInt(json, "code_unit", 0);
+                if (cp > 0) {
+                    String text = new String(new char[]{(char) cp});
+                    KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+                    KeyEvent[] events = kcm.getEvents(text.toCharArray());
+                    if (events != null) {
+                        for (KeyEvent ev : events) {
+                            inputBridge.inject(ev);
+                        }
+                    }
+                }
+            } else if ("rotate".equals(type)) {
+                rotateNext();
+            }
+        } catch (Throwable t) {
+            System.err.println("rdps-helper input error: " + DisplayCapture.unwrapMessage(t));
+        }
+    }
+
+    private void injectMouse(String json) throws Exception {
+        String op = extractJsonString(json, "op");
+        int x = extractJsonInt(json, "x", 0);
+        int y = extractJsonInt(json, "y", 0);
+        int buttons = extractJsonInt(json, "buttons", 0);
+        int actionBtn = extractJsonInt(json, "btn", 0);
+        int vscroll = extractJsonInt(json, "vscroll", 0);
+        int hscroll = extractJsonInt(json, "hscroll", 0);
+
+        long now = SystemClock.uptimeMillis();
+        int action;
+        if ("down".equals(op)) {
+            if (mouseDownTime == 0L) {
+                mouseDownTime = now;
+            }
+            action = MotionEvent.ACTION_DOWN;
+        } else if ("up".equals(op)) {
+            action = MotionEvent.ACTION_UP;
+        } else if ("move".equals(op)) {
+            action = buttons != 0 ? MotionEvent.ACTION_MOVE : MotionEvent.ACTION_HOVER_MOVE;
+        } else if ("scroll".equals(op)) {
+            action = MotionEvent.ACTION_SCROLL;
+        } else {
+            action = MotionEvent.ACTION_HOVER_MOVE;
+        }
+
+        long downTime = (buttons != 0 || action == MotionEvent.ACTION_UP) && mouseDownTime != 0L
+                ? mouseDownTime
+                : now;
+
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = buttons != 0 ? 1.0f : 0.0f;
+        coords[0].size = 1.0f;
+        if (action == MotionEvent.ACTION_SCROLL) {
+            coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll / 120.0f);
+            coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll / 120.0f);
+        }
+
+        MotionEvent ev = MotionEvent.obtain(
+                downTime,
+                now,
+                action,
+                1,
+                props,
+                coords,
+                0,
+                buttons,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                0);
+        try {
+            if (actionBtn != 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP)) {
+                try {
+                    Method setActionBtn = MotionEvent.class.getDeclaredMethod("setActionButton", int.class);
+                    setActionBtn.setAccessible(true);
+                    setActionBtn.invoke(ev, actionBtn);
+                } catch (Throwable ignored) {
+                }
+            }
+            inputBridge.inject(ev);
+        } finally {
+            ev.recycle();
+            if (action == MotionEvent.ACTION_UP && buttons == 0) {
+                mouseDownTime = 0L;
+            }
+        }
+    }
+
+    private void rotateNext() {
+        try {
+            DisplayCapture.DisplaySnapshot snap = DisplayCapture.queryDefaultDisplay();
+            int nextRot = (snap.rotation + 1) & 3;
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            if (wms != null) {
+                try {
+                    Method m = wms.getClass().getMethod("freezeRotation", int.class, String.class);
+                    m.invoke(wms, nextRot, "rdps-helper");
+                } catch (NoSuchMethodException e) {
+                    Method m = wms.getClass().getMethod("freezeRotation", int.class);
+                    m.invoke(wms, nextRot);
+                }
+            }
+            Thread.sleep(350);
+            currentDisplay = DisplayCapture.queryDefaultDisplay();
+            sendDisplayInfoEvent(currentDisplay);
+        } catch (Throwable t) {
+            System.err.println("rdps-helper input error: " + DisplayCapture.unwrapMessage(t));
+        }
+    }
+
+    private void writeFrame(short msgType, long ptsUs, int flags, byte[] payload) throws Exception {
+        ByteBuffer hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.putInt(IPC_MAGIC);
+        hdr.putShort(IPC_VERSION);
+        hdr.putShort(msgType);
+        hdr.putLong(ptsUs);
+        hdr.putInt(flags);
+        hdr.putInt(payload.length);
+        synchronized (writeLock) {
+            out.write(hdr.array());
+            if (payload.length > 0) {
+                out.write(payload);
+            }
+            out.flush();
+        }
+    }
+
+    private static void readFully(InputStream in, byte[] buf, int off, int len) throws Exception {
+        int readTotal = 0;
+        while (readTotal < len) {
+            int n = in.read(buf, off + readTotal, len - readTotal);
+            if (n < 0) {
+                throw new EOFException("unexpected EOF on helper IPC socket");
+            }
+            readTotal += n;
+        }
+    }
+
+    private static String extractJsonString(String json, String key) {
+        String needle = "\"" + key + "\":\"";
+        int idx = json.indexOf(needle);
+        if (idx < 0) {
+            return "";
+        }
+        int start = idx + needle.length();
+        int end = json.indexOf('"', start);
+        return end > start ? json.substring(start, end) : "";
+    }
+
+    private static int extractJsonInt(String json, String key, int def) {
+        String needle = "\"" + key + "\":";
+        int idx = json.indexOf(needle);
+        if (idx < 0) {
+            return def;
+        }
+        int i = idx + needle.length();
+        while (i < json.length() && json.charAt(i) == ' ') {
+            i++;
+        }
+        int start = i;
+        if (i < json.length() && json.charAt(i) == '-') {
+            i++;
+        }
+        while (i < json.length() && Character.isDigit(json.charAt(i))) {
+            i++;
+        }
+        if (i == start) {
+            return def;
+        }
+        try {
+            return Integer.parseInt(json.substring(start, i));
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    private static boolean extractJsonBool(String json, String key) {
+        String needle = "\"" + key + "\":";
+        int idx = json.indexOf(needle);
+        if (idx < 0) {
+            return false;
+        }
+        int i = idx + needle.length();
+        while (i < json.length() && json.charAt(i) == ' ') {
+            i++;
+        }
+        return json.startsWith("true", i);
+    }
+}

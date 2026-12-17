@@ -104,18 +104,18 @@ flowchart LR
 - **FR-5.4 本机 IPC 隔离**：`/data/adb/rdpsd/` 目录 `0700`，Unix socket `0600`，且通过 `SO_PEERCRED` 校验连接方 UID 必须匹配当前拉起的 `helper`。
 - **FR-5.5 单客户端策略**：默认单客户端且采用 **认证后抢占模式（`preempt`）**——新连接完成 NLA 认证通过后，再优雅断开旧会话并启动新会话（避免弱网半开僵尸连接锁死自身，且未认证连接无法干扰现有会话）；可配置为 `reject`（拒绝新连接）。P2 再考虑多客户端。
 
-### FR-6 模块设置入口与配置管理
+### FR-6 模块设置入口与配置管理（Kotlin 原生伴生 App + 模块入口）
 
-- **FR-6.1 模块 WebUI（`webroot/`）**：遵循 KernelSU / APatch / WebUI-X / MMRL 标准，提供轻量图形管理页：
-  - 服务状态（含未配置待机引导）、本机各网卡 IP/端口、TLS 证书 **SHA-256 与 SHA-1 双指纹**展示与复制
-  - 启动 / 停止 / 重启服务
-  - 设置用户名与密码（支持**一键生成 16 位强随机密码**与复制；前端通过 `stdin` 管道调用 `rdpsd --set-password` 计算并原子写入 `nt_hash`，不回显明文、不走 CLI 参数）
+- **FR-6.1 原生伴生管理 App（`rdps-manager.apk`，Kotlin + Jetpack Compose Material 3）**：面向 Magisk / KernelSU / APatch 全生态提供开箱即用的桌面管理入口（纯 CLI Gradle 构建，随模块内置安装或通过模块卡片 `action.sh` 一键拉起，不依赖第三方 WebUI 启动器）：
+  - 服务状态（含未配置待机引导）、本机各网卡 IP/端口、TLS 证书 **SHA-256 与 SHA-1 双指纹**展示与一键复制
+  - 启动 / 停止 / 重启服务（通过 `libsu` / `su -c` 调用白名单 `rdpsd` CLI）
+  - 设置用户名与密码（支持**一键生成 16 位强随机密码**与复制；严格通过 `stdin` 管道调用 `rdpsd --set-password` 计算并原子写入 `nt_hash`，不回显明文、不走 CLI 参数）
   - 图形化修改常用配置并校验生效（监听端口、网段白名单 `allowed_cidrs`、帧率、码率、`max_long_edge`、输入后端、息屏熄背光、单客户端策略、旋转快捷键与恢复开关、日志级别）
-  - 一键执行 ROM 适配自检（`rdpsd --probe`）并展示结果
-  - 查看滚动日志、一键导出 `.rdp` 配置与 `.cer` 证书到可访问目录
-- **FR-6.2 模块 Action 入口（`action.sh`）**：适配 Magisk / KernelSU / APatch 模块卡片操作按钮：输出当前运行状态、监听地址与双指纹，支持一键启停切换（若已安装 WebUI 启动器可快捷引导）。
+  - 一键执行 ROM 适配自检（`rdpsd --probe --json`）并结构化展示各子项结果
+  - 查看滚动日志、一键导出 `.rdp` 配置与 `.cer` 证书并调用 Android 系统分享菜单发送至 PC
+- **FR-6.2 模块 Action 入口（`action.sh`）与可选 `webroot/`**：适配 Magisk / KernelSU / APatch 模块卡片操作按钮：若已安装伴生 App 则直接 `am start` 拉起配置界面，同时在终端输出当前运行状态、监听地址与双指纹，支持无界面一键启停切换（可选保留轻量 `webroot/` 兼容 KSU/APatch 内置 WebUI）。
 - **FR-6.3 CLI 与配置项（最小集）**：
-  - CLI 子命令/参数：`--version`、`--check-config`、`--hash-password`（stdin 读取）、`--set-password --user <name>`（stdin 读取）、`--probe`、`--export-rdp`、`--export-cert`。
+  - CLI 子命令/参数：`--version`、`--check-config`、`--hash-password`（stdin 读取）、`--set-password --user <name>`（stdin 读取）、`--fingerprint [--json]`、`--probe [--json]`、`--export-rdp`、`--export-cert`。
   - 配置项：`bind_addr`、`port`、`allowed_cidrs`、`username`、`nt_hash`、`strict_domain`（可选）、`tls_cert`、`tls_key`、`fps`、`bitrate_kbps`、`max_long_edge`（默认 1920）、`keyframe_interval_s`、`input_backend`（`auto|input_manager|uinput`）、`helper_uid`（`auto|shell|root`）、`turn_screen_off`（默认 false）、`default_orientation`、`rotation_shortcut`、`restore_rotation`（默认 true）、`single_client_policy`（`preempt|reject`）、`log_level`。
 
 ## 5. 非功能需求

@@ -1,0 +1,623 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
+use bytes::Bytes;
+use rdps_common::HelperUidPolicy;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[cfg(unix)]
+use crate::helper::{configure_child_process, stage_helper_dex_for_runtime};
+#[cfg(unix)]
+use crate::ipc::{FLAG_RAW_RGBA, FrameHeader, HEADER_LEN, IPC_MAGIC, IPC_VERSION, MsgType};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfoSnapshot {
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub density_dpi: i32,
+    pub rotation: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RgbaFramePacket {
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    DisplayChanged(DisplayInfoSnapshot),
+    RgbaFrame(RgbaFramePacket),
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionSourceConfig {
+    AndroidHelper {
+        helper_dex: PathBuf,
+        uid_policy: HelperUidPolicy,
+        fps: u32,
+    },
+    Mock {
+        logical_width: u32,
+        logical_height: u32,
+        fps: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ControlCommand {
+    StartRgba { width: u32, height: u32, fps: u32 },
+    Stop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputCommand {
+    Mouse {
+        op: &'static str,
+        x: i32,
+        y: i32,
+        buttons: i32,
+        btn: i32,
+        vscroll: i32,
+        hscroll: i32,
+    },
+    Key {
+        keycode: i32,
+        down: bool,
+        meta: i32,
+    },
+    Unicode {
+        code_unit: u16,
+    },
+    Rotate,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputCommandSender {
+    tx: mpsc::Sender<InputCommand>,
+}
+
+impl InputCommandSender {
+    pub fn send(&self, cmd: InputCommand) {
+        if let Err(err) = self.tx.try_send(cmd) {
+            tracing::debug!("dropping input command (helper channel full or closed): {err}");
+        }
+    }
+}
+
+/// Active session bridge connected to either an on-demand `rdps-helper` process over private
+/// inherited anonymous pipes (`--session --stdio`, SELinux Enforcing safe across Android 11–16+)
+/// or an in-process synthetic mock generator (for host integration tests).
+///
+/// Dropping `SessionBridge` immediately closes the pipes and kills the child `rdps-helper` process.
+pub struct SessionBridge {
+    pub initial_display: DisplayInfoSnapshot,
+    pub spawn_mode: String,
+    control_tx: mpsc::Sender<ControlCommand>,
+    input_tx: InputCommandSender,
+    display_rx: mpsc::Receiver<DisplayInfoSnapshot>,
+    frame_rx: watch::Receiver<Option<RgbaFramePacket>>,
+    _shutdown_tx: oneshot::Sender<()>,
+}
+
+impl SessionBridge {
+    pub async fn start(source: &SessionSourceConfig) -> Result<Self> {
+        match source {
+            SessionSourceConfig::Mock {
+                logical_width,
+                logical_height,
+                fps,
+            } => Ok(Self::start_mock(*logical_width, *logical_height, *fps)),
+            SessionSourceConfig::AndroidHelper {
+                helper_dex,
+                uid_policy,
+                fps: _,
+            } => Self::start_android_helper(helper_dex, *uid_policy).await,
+        }
+    }
+
+    pub fn input_sender(&self) -> InputCommandSender {
+        self.input_tx.clone()
+    }
+
+    pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
+        self.control_tx
+            .send(ControlCommand::StartRgba { width, height, fps })
+            .await
+            .map_err(|_| anyhow::anyhow!("session bridge control channel closed"))
+    }
+
+    pub fn request_rgba(&self, width: u32, height: u32, fps: u32) {
+        let _ = self
+            .control_tx
+            .try_send(ControlCommand::StartRgba { width, height, fps });
+    }
+
+    /// Cancel-safe wait for the next display change or latest RGBA frame.
+    pub async fn next_event(&mut self) -> Option<SessionEvent> {
+        tokio::select! {
+            biased;
+            maybe_disp = self.display_rx.recv() => {
+                maybe_disp.map(SessionEvent::DisplayChanged)
+            }
+            res = self.frame_rx.changed() => {
+                if res.is_err() {
+                    return None;
+                }
+                let frame = self.frame_rx.borrow_and_update().clone();
+                frame.map(SessionEvent::RgbaFrame)
+            }
+        }
+    }
+
+    fn start_mock(logical_width: u32, logical_height: u32, default_fps: u32) -> Self {
+        let initial_display = DisplayInfoSnapshot {
+            logical_width,
+            logical_height,
+            density_dpi: 420,
+            rotation: 0,
+        };
+        let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
+        let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
+        let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+        let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut active_size: Option<(u32, u32, u32)> = None;
+            let mut cur_disp = initial_display;
+            let mut tick_idx: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_millis(
+                (1000 / default_fps.clamp(1, 60)) as u64,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    maybe_ctrl = control_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(ControlCommand::StartRgba { width, height, fps }) => {
+                                active_size = Some((width, height, fps.clamp(1, 60)));
+                                interval = tokio::time::interval(Duration::from_millis((1000 / fps.clamp(1, 60)) as u64));
+                                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                            Some(ControlCommand::Stop) => {
+                                active_size = None;
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_in = input_rx.recv() => {
+                        if let Some(InputCommand::Rotate) = maybe_in {
+                            cur_disp.rotation = (cur_disp.rotation + 1) & 3;
+                            std::mem::swap(&mut cur_disp.logical_width, &mut cur_disp.logical_height);
+                            let _ = display_tx.send(cur_disp).await;
+                        }
+                    }
+                    _ = interval.tick(), if active_size.is_some() => {
+                        let (w, h, _) = active_size.unwrap();
+                        tick_idx = tick_idx.wrapping_add(1);
+                        let data = generate_mock_rgba_frame(w, h, tick_idx);
+                        let _ = frame_tx.send(Some(RgbaFramePacket {
+                            width: w,
+                            height: h,
+                            pts_us: tick_idx * 33_333,
+                            data: Bytes::from(data),
+                        }));
+                    }
+                }
+            }
+        });
+
+        Self {
+            initial_display,
+            spawn_mode: "mock".to_string(),
+            control_tx,
+            input_tx: InputCommandSender { tx: input_raw_tx },
+            display_rx,
+            frame_rx,
+            _shutdown_tx: shutdown_tx,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn start_android_helper(
+        _helper_dex: &Path,
+        _uid_policy: HelperUidPolicy,
+    ) -> Result<Self> {
+        bail!(
+            "Android helper session IPC requires a Unix/Android target (use --mock-source on Windows host)"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn start_android_helper(helper_dex: &Path, uid_policy: HelperUidPolicy) -> Result<Self> {
+        if !helper_dex.exists() {
+            bail!("helper dex not found at {}", helper_dex.display());
+        }
+        let staged_dex = stage_helper_dex_for_runtime(helper_dex)?;
+
+        let attempts: Vec<(&str, bool)> = match uid_policy {
+            HelperUidPolicy::Auto => vec![("shell(uid=2000)", true), ("root(uid=0)", false)],
+            HelperUidPolicy::Shell => vec![("shell(uid=2000)", true)],
+            HelperUidPolicy::Root => vec![("root(uid=0)", false)],
+        };
+
+        let mut errors = Vec::new();
+        for (label, drop_to_shell) in attempts {
+            match spawn_android_session_once(&staged_dex, label, drop_to_shell).await {
+                Ok(bridge) => return Ok(bridge),
+                Err(err) => {
+                    tracing::warn!(mode = label, error = %format!("{err:#}"), "helper session spawn attempt failed");
+                    errors.push(format!("{label}: {err:#}"));
+                }
+            }
+        }
+        bail!(
+            "all helper session spawn attempts failed: {}",
+            errors.join(" | ")
+        )
+    }
+}
+
+fn generate_mock_rgba_frame(width: u32, height: u32, tick: u64) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let bar_x = ((tick as usize) * 8) % w.max(1);
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let g = ((y * 255) / h.max(1)) as u8;
+        for x in 0..w {
+            let px = row_off + x * 4;
+            let highlight = x >= bar_x && x < (bar_x + 24).min(w);
+            buf[px] = if highlight {
+                0xFF
+            } else {
+                ((x * 255) / w.max(1)) as u8
+            }; // R
+            buf[px + 1] = if highlight { 0xE0 } else { g }; // G
+            buf[px + 2] = if highlight { 0x40 } else { 0x90 }; // B
+            buf[px + 3] = 0xFF; // A
+        }
+    }
+    buf
+}
+
+#[cfg(unix)]
+#[derive(Debug, Deserialize)]
+struct HelperEventEnvelope {
+    event: String,
+    #[serde(default)]
+    logical_width: u32,
+    #[serde(default)]
+    logical_height: u32,
+    #[serde(default)]
+    density_dpi: i32,
+    #[serde(default)]
+    rotation: i32,
+}
+
+#[cfg(unix)]
+async fn read_aligned_initial_header<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<FrameHeader> {
+    use tokio::io::AsyncReadExt;
+
+    // Scan up to 4 KiB for IPC_MAGIC + IPC_VERSION so any incidental shell/ART banner line before
+    // `Main.main()` redirects `System.out` to `System.err` cannot corrupt framing.
+    let mut magic_prefix = [0u8; 6];
+    magic_prefix[0..4].copy_from_slice(&IPC_MAGIC.to_le_bytes());
+    magic_prefix[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+
+    let mut matched = 0usize;
+    let mut scanned = 0usize;
+    while matched < magic_prefix.len() {
+        if scanned > 4096 {
+            bail!("exceeded 4 KiB without encountering RDPS IPC magic header");
+        }
+        let mut b = [0u8; 1];
+        reader
+            .read_exact(&mut b)
+            .await
+            .context("EOF before initial RDPS IPC magic header")?;
+        scanned += 1;
+        if b[0] == magic_prefix[matched] {
+            matched += 1;
+        } else if b[0] == magic_prefix[0] {
+            matched = 1;
+        } else {
+            matched = 0;
+        }
+    }
+
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    hdr_buf[0..6].copy_from_slice(&magic_prefix);
+    reader
+        .read_exact(&mut hdr_buf[6..])
+        .await
+        .context("EOF reading initial RDPS IPC header body")?;
+    FrameHeader::decode(&hdr_buf).context("invalid initial IPC header")
+}
+
+#[cfg(unix)]
+async fn spawn_android_session_once(
+    dex_path: &Path,
+    label: &str,
+    drop_to_shell: bool,
+) -> Result<SessionBridge> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command;
+
+    let app_process = if Path::new("/system/bin/app_process64").exists() {
+        "/system/bin/app_process64"
+    } else {
+        "/system/bin/app_process"
+    };
+    if !Path::new(app_process).exists() {
+        bail!("{app_process} not found");
+    }
+
+    let mut cmd = if drop_to_shell && Path::new("/system/bin/sh").exists() {
+        let mut c = Command::new("/system/bin/sh");
+        c.arg("-c").arg("exec \"$@\"").arg("sh").arg(app_process);
+        c
+    } else {
+        Command::new(app_process)
+    };
+
+    if Path::new("/data/local/tmp").exists() {
+        cmd.current_dir("/data/local/tmp");
+    }
+    cmd.env("CLASSPATH", dex_path)
+        .arg("/system/bin")
+        .arg("--nice-name=rdps-helper")
+        .arg("com.androidrdps.helper.Main")
+        .arg("--session")
+        .arg("--stdio")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    unsafe {
+        cmd.pre_exec(move || configure_child_process(drop_to_shell));
+    }
+
+    let mut child = cmd
+        .spawn()
+        .context("failed to spawn rdps-helper --session --stdio")?;
+    let mut writer = child.stdin.take().context("missing child stdin pipe")?;
+    let mut reader = child.stdout.take().context("missing child stdout pipe")?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    tracing::warn!(target: "rdps_helper", "{}", line.trim());
+                }
+            }
+        });
+    }
+
+    // Read mandatory initial `display_info` event frame before declaring session ready.
+    let init_res = tokio::time::timeout(Duration::from_secs(4), async {
+        let hdr = read_aligned_initial_header(&mut reader).await?;
+        if hdr.msg_type != MsgType::EventJson {
+            bail!("expected initial EventJson, got {:?}", hdr.msg_type);
+        }
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .context("EOF reading initial display_info payload")?;
+        let env: HelperEventEnvelope =
+            serde_json::from_slice(&payload).context("invalid display_info JSON")?;
+        if env.event != "display_info" || env.logical_width == 0 || env.logical_height == 0 {
+            bail!(
+                "unexpected initial event payload: {}",
+                String::from_utf8_lossy(&payload)
+            );
+        }
+        Ok(DisplayInfoSnapshot {
+            logical_width: env.logical_width,
+            logical_height: env.logical_height,
+            density_dpi: env.density_dpi,
+            rotation: env.rotation,
+        })
+    })
+    .await;
+
+    let initial_display = match init_res {
+        Ok(Ok(disp)) => disp,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!("timed out waiting for initial display_info from rdps-helper");
+        }
+    };
+
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
+    let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
+    let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+    let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let active_dims = std::sync::Arc::new(std::sync::Mutex::new((0u32, 0u32)));
+    let active_dims_writer = active_dims.clone();
+    let active_dims_reader = active_dims;
+
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ctrl = control_rx.recv() => {
+                    let Some(ctrl) = maybe_ctrl else { break };
+                    if let ControlCommand::StartRgba { width, height, .. } = &ctrl {
+                        *active_dims_writer.lock().unwrap() = (*width, *height);
+                    }
+                    let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
+                    let hdr = FrameHeader {
+                        msg_type: MsgType::ControlJson,
+                        pts_us: 0,
+                        flags: 0,
+                        payload_len: payload.len() as u32,
+                    };
+                    if writer.write_all(&hdr.encode()).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+                maybe_in = input_rx.recv() => {
+                    let Some(cmd) = maybe_in else { break };
+                    let Ok(payload) = serde_json::to_vec(&cmd) else { continue };
+                    let hdr = FrameHeader {
+                        msg_type: MsgType::InputCmd,
+                        pts_us: 0,
+                        flags: 0,
+                        payload_len: payload.len() as u32,
+                    };
+                    if writer.write_all(&hdr.encode()).await.is_err()
+                        || writer.write_all(&payload).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let reader_handle = tokio::spawn(async move {
+        let mut hdr_buf = [0u8; HEADER_LEN];
+        while reader.read_exact(&mut hdr_buf).await.is_ok() {
+            let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                tracing::warn!("invalid IPC frame header from rdps-helper; closing stream");
+                break;
+            };
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            match hdr.msg_type {
+                MsgType::EventJson => {
+                    if let Ok(env) = serde_json::from_slice::<HelperEventEnvelope>(&payload)
+                        && env.event == "display_info"
+                        && env.logical_width > 0
+                        && env.logical_height > 0
+                    {
+                        let _ = display_tx
+                            .send(DisplayInfoSnapshot {
+                                logical_width: env.logical_width,
+                                logical_height: env.logical_height,
+                                density_dpi: env.density_dpi,
+                                rotation: env.rotation,
+                            })
+                            .await;
+                    }
+                }
+                MsgType::VideoAu if (hdr.flags & FLAG_RAW_RGBA) != 0 => {
+                    let (w, h) = *active_dims_reader.lock().unwrap();
+                    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                    if w > 0 && h > 0 && payload.len() == expected {
+                        let _ = frame_tx.send(Some(RgbaFramePacket {
+                            width: w,
+                            height: h,
+                            pts_us: hdr.pts_us,
+                            data: Bytes::from(payload),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut shutdown_rx => {}
+            _ = child.wait() => {}
+        }
+        writer_handle.abort();
+        reader_handle.abort();
+        let _ = child.kill().await;
+    });
+
+    Ok(SessionBridge {
+        initial_display,
+        spawn_mode: label.to_string(),
+        control_tx,
+        input_tx: InputCommandSender { tx: input_raw_tx },
+        display_rx,
+        frame_rx,
+        _shutdown_tx: shutdown_tx,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_session_bridge_streams_frames_and_rotates() {
+        let mut bridge = SessionBridge::start(&SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 30,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(bridge.initial_display.logical_width, 1080);
+        assert_eq!(bridge.initial_display.logical_height, 2400);
+
+        bridge.start_rgba(320, 720, 30).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), bridge.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            SessionEvent::RgbaFrame(frame) => {
+                assert_eq!(frame.width, 320);
+                assert_eq!(frame.height, 720);
+                assert_eq!(frame.data.len(), 320 * 720 * 4);
+            }
+            other => panic!("expected RgbaFrame, got {other:?}"),
+        }
+
+        bridge.input_sender().send(InputCommand::Rotate);
+        let mut saw_rotate = false;
+        for _ in 0..5 {
+            if let Some(SessionEvent::DisplayChanged(disp)) =
+                tokio::time::timeout(Duration::from_secs(2), bridge.next_event())
+                    .await
+                    .unwrap()
+            {
+                assert_eq!(disp.logical_width, 2400);
+                assert_eq!(disp.logical_height, 1080);
+                assert_eq!(disp.rotation, 1);
+                saw_rotate = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rotate,
+            "expected DisplayChanged after Rotate input command"
+        );
+    }
+}

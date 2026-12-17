@@ -5,6 +5,29 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
 ipnet.workspace = true
+ironrdp-egfx.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-server.workspace = true
+rcgen.workspace = true
 rdps-common.workspace = true
+rdps-gfx.workspace = true
+rdps-input.workspace = true
+rdps-video.workspace = true
+rsa.workspace = true
+rustls-pki-types.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+time.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ironrdp-connector = { version = "0.13", default-features = false }
+ironrdp-core = "0.3"
+ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+ironrdp-tokio = { version = "0.13", default-features = false }

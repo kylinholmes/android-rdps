@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 libc.workspace = true
 rdps-common.workspace = true
 serde.workspace = true

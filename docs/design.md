@@ -18,7 +18,7 @@
    - `rdps-helper`（Java/ART，`app_process`）仅在会话激活时**按需拉起**，**默认降权至 `UID 2000 (shell)` / `u:r:shell:s0`**（全 ROM 通用豁免域，失败自动回退 `root`），负责双路径虚拟显示、跨 SoC 硬编、`InputManager` 注入与旋转控制；退出或父进程死亡时立即销毁。
 5. **双捕获后端 + 渐进降级 MediaCodec**：捕获自动探测 `DisplayManager.createVirtualDisplay`（Android 14–16+）与 `SurfaceControl.createDisplay`（Android 11–13）；硬编逐级探测参数并手动前置 SPS/PPS，配 `KEY_REPEAT_PREVIOUS_FRAME_AFTER` 保障静止画面首帧。
 6. **互补双输入后端**：优先 `helper` 侧 `InputManager.injectInputEvent`（`SOURCE_MOUSE` 精确绝对坐标、悬停/右键/滚轮、导航键与 Unicode 文本，旋转天然对齐），回退 `rdpsd` 侧 `/dev/uinput`（`EV_KEY` + `INPUT_PROP_DIRECT` 绝对触控含旋转变换 + 独立 `REL_WHEEL`），配合 `SYSPTR_NULL` 消除双光标。
-7. **模块原生管理入口**：内置 `webroot/`（KSU / APatch / WebUI-X / MMRL 图形配置页）与 `action.sh`（Magisk / KSU / APatch 快捷操作），底层统一调用 `rdpsd` CLI 子命令，附带 `rdpsd --probe` 一键 ROM 适配诊断。
+7. **原生伴生管理 App + 模块快捷入口**：提供 **Kotlin + Jetpack Compose（Material 3）** 编写的轻量伴生设置 App（`rdps-manager.apk`，纯 CLI Gradle 构建，不依赖第三方 WebUI 宿主，Magisk / KSU / APatch 通用），辅以 `action.sh`（点击模块操作按钮直接拉起 App 或输出状态/双指纹）与可选 `webroot/`，底层统一调用 `rdpsd` CLI 子命令（密码严格走 `stdin` 管道），附带 `rdpsd --probe` 一键 ROM 适配诊断。
 
 ## 2. 总体架构
 
@@ -46,7 +46,7 @@ flowchart TB
             INP["输入路由 (坐标映射 / 快捷键拦截 / 防粘键 / uinput 回退)"]
         end
 
-        MGR["模块管理入口: webroot WebUI & action.sh"]
+        MGR["管理入口: Kotlin 伴生 App (rdps-manager.apk) / action.sh"]
     end
 
     CLIENT["Windows 10/11 原生 mstsc / FreeRDP"]
@@ -56,11 +56,11 @@ flowchart TB
     SF --> VD
     VD -->|"零拷贝 Surface (16 像素对齐)"| ENC
     CAP -.->|"控制与监听"| VD
-    ENC -->|"Annex-B AU 帧流 + 事件 (Unix Socket 0600 + SO_PEERCRED)"| GFX
+    ENC -->|"Annex-B AU 帧流 + 事件 (私有继承管道 IPC)"| GFX
     INP -->|"输入命令 (首选 InputManager)"| INJ
     SESS -->|"启停 / 旋转 / 重配置命令"| ROT
     SESS -->|"按需拉起 + PR_SET_PDEATHSIG"| Helper
-    MGR -->|"ksu.exec 白名单 CLI (密码仅走 stdin)"| SESS
+    MGR -->|"su 白名单 CLI (密码仅走 stdin)"| SESS
     PROTO <--> GFX
     PROTO <--> INP
     PROTO <--> SESS
@@ -81,16 +81,14 @@ android-rdps/
 ├─ bin/rdpsd/                 # 主程序：daemon 模式 + CLI（--probe/--check-config/--hash-password/--set-password/--export-*）
 ├─ android/
 │  ├─ helper/                 # Java 源码（minSdk 30，d8 编译为 rdps-helper.dex）
+│  ├─ app/                    # Kotlin + Jetpack Compose 伴生设置 App（CLI Gradle 构建 rdps-manager.apk）
 │  └─ module/                 # 通用 Root 模块（Magisk / KernelSU / APatch）
 │     ├─ module.prop
-│     ├─ customize.sh         # 安装/升级脚本（初始化目录、保留已有配置与证书）
+│     ├─ customize.sh         # 安装/升级脚本（初始化目录、安装伴生 APK、保留已有配置与证书）
 │     ├─ service.sh           # 等 sys.boot_completed=1 + flock + 退避拉起 rdpsd
-│     ├─ action.sh            # 模块卡片快捷操作：状态/指纹输出、启停切换
+│     ├─ action.sh            # 模块卡片快捷操作：拉起伴生 App 或输出状态/指纹、启停切换
 │     ├─ sepolicy.rule        # 最小规则（默认尽量为空）
-│     └─ webroot/             # 标准模块 WebUI（零外部构建依赖的轻量 HTML/CSS/JS）
-│        ├─ index.html
-│        ├─ app.js
-│        └─ style.css
+│     └─ app/rdps-manager.apk # 随模块打包的 Kotlin 伴生配置 App
 ├─ docs/
 └─ tests/                     # 协议集成测试、模拟帧源测试、多 API 模拟器回归脚本
 ```
@@ -126,36 +124,33 @@ android-rdps/
    - `RotationController`：读取并保存 `Settings.System.ACCELEROMETER_ROTATION` 与 `USER_ROTATION`；切换方向时优先通过 `IWindowManager.freezeRotation(rot)` / `thawRotation()` + 关闭自动旋转，反射不可用时回退 `wm user-rotation lock <0..3>`。通过 `DisplayManager.registerDisplayListener` 监听变化并做 **300ms 防抖**，上报 `DisplayChanged{logicalW, logicalH, rotation}`。
    - `PowerController`：会话激活时通过 `PowerManager` 逻辑唤醒设备（必要时注入 `KEYCODE_WAKEUP`）；若 `turn_screen_off = true`，按版本反射 `DisplayControl.getPhysicalDisplayToken` / `SurfaceControl.getInternalDisplayToken` + `setDisplayPowerMode(OFF)` 熄灭物理背光，失败时优雅降级为保持最低亮度并记录告警。
 
-5. **安全 IPC 协议**：
-   - Unix socket `/data/adb/rdpsd/helper.sock`（所在目录 `0700`，socket `0600`）；`rdpsd` `accept()` 后通过 `SO_PEERCRED` 校验对端 `uid == expected_helper_uid`，拒绝一切非授权连接。
-   - 帧协议：`{magic: u32, version: u16, msg_type: u16, pts_us: u64, flags: u32, payload_len: u32} + payload`。控制/输入消息走 JSON 或 postcard 小包，视频 AU 走独立二进制消息类型；写入阻塞时 helper 丢弃非关键帧并置位 `needs_keyframe`，与 Rust 侧 GOP 状态机联动。
+5. **安全 IPC 与 SELinux Enforcing 适配协议**：
+   - 由于 `/data/adb` 为 `0700 root:root`，`rdpsd` 运行期将 `rdps-helper.dex` 暂存至 `/data/local/tmp/rdpsd/`（目录 `0750 root:shell`，配合 `restorecon` 确保 `u:r:shell:s0` 可加载 DEX）；会话 IPC 直接通过父子进程**私有匿名管道（`--session --stdio`，启动即重定向 `System.out -> System.err` 隔离框架日志）**双向传输（辅以本地 Unix socket `SO_PEERCRED` 校验能力），天然杜绝本机其他进程（含同 UID 2000 进程）越权接入，且在 Android 11–16+ SELinux Enforcing 下无需任何额外 `sepolicy.rule` 放行 `sock_file`/`connectto`。
+   - 帧协议：`{magic: u32, version: u16, msg_type: u16, pts_us: u64, flags: u32, payload_len: u32} + payload`（24 字节小端头）。控制/输入消息走 JSON 小包，视频帧走独立二进制消息类型；写入阻塞时丢弃旧帧并联动 Rust 侧 GOP 状态机。
 
-### 4.2 通用 Root 模块与设置入口（Magisk / KernelSU / APatch）
+### 4.2 通用 Root 模块与 Kotlin 伴生设置 App（Magisk / KernelSU / APatch）
 
 ```
 /data/adb/modules/rdpsd/
 ├─ module.prop
-├─ customize.sh        # 首次安装初始化 /data/adb/rdpsd/（0700）；升级时绝不覆盖已有 rdpsd.toml 与 tls/
+├─ customize.sh        # 首次安装初始化 /data/adb/rdpsd/（0700）并 pm install 伴生 APK；升级绝不覆盖已有配置与证书
 ├─ service.sh          # MODDIR=${0%/*}；等 sys.boot_completed=1；flock 防重；退避循环拉起 rdpsd
-├─ action.sh           # 模块“操作”按钮：显示状态/IP/端口/TLS 指纹，一键切换启停
-├─ sepolicy.rule       # 仅保留必需的最小规则（优先为空）
-├─ bin/
-│  ├─ rdpsd            # 静态/最小 libc 依赖的 Rust 二进制（支持 aarch64，开发含 x86_64）
-│  └─ rdps-helper.dex  # Java helper dex
-└─ webroot/            # KSU / APatch / WebUI-X / MMRL 标准模块 WebUI
-   ├─ index.html
-   ├─ app.js           # 通过 ksu.exec 仅调用白名单 rdpsd CLI 子命令
-   └─ style.css
+├─ action.sh           # 模块“操作”按钮：优先 am start 拉起伴生 App，同时输出状态/IP/端口/TLS 双指纹
+├─ sepolicy.rule       # 仅保留必需的最小规则（实测 Enforcing 下默认为空即可运行）
+├─ app/
+│  └─ rdps-manager.apk # Kotlin + Jetpack Compose (Material 3) 伴生设置 App
+└─ bin/
+   ├─ rdpsd            # Rust 守护进程二进制（arm64-v8a / x86_64）
+   └─ rdps-helper.dex  # Java helper dex
 
 /data/adb/rdpsd/       # 权限 0700（模块卸载或升级时持久化）
 ├─ rdpsd.toml          # 权限 0600
 ├─ tls/{cert.pem,key.pem} # 权限 0600
-├─ helper.sock         # 运行期创建，权限 0600
 └─ rdpsd.log           # 滚动日志
 ```
 
-- **WebUI 安全设计**：前端不拼接原始 shell 改文件，而是通过 `ksu.exec` 调用 `rdpsd` 提供的结构化 CLI 接口（如 `rdpsd --status-json`、`rdpsd --probe --json`、`rdpsd --set-config ...`、`rdpsd --set-password --user <name>`、`rdpsd --export-rdp /sdcard/Download/`）。其中设置密码时**只通过 `stdin` 管道传入密码**（严禁作为 CLI 参数，避免 `/proc/<pid>/cmdline` 或日志泄漏），并提供“一键生成 16 位强随机密码”功能；配置写入前先做完整 TOML 校验并原子落盘（`0600`），支持修改后一键热重载服务。
-- **`action.sh` 兼容纯 Magisk 环境**：即使未安装 KsuWebUI / MMRL，点击 Magisk 模块卡片的 Action 按钮也能直接查看服务运行状态、监听 IP/端口、TLS 双指纹（SHA-256 与 SHA-1）并切换启停。
+- **Kotlin 伴生设置 App 安全设计**：采用纯 Kotlin + Jetpack Compose（Material 3）编写，纯命令行 Gradle Wrapper 即可编译打包，在纯 Magisk（无内置 WebUI 宿主）、KernelSU 与 APatch 上均提供一致的原生桌面图标与模块卡片入口。App 不直接拼接自由 shell 改配置文件，而是通过 root shell（`libsu` / `su -c`）调用 `rdpsd` 提供的结构化 CLI（`--check-config`、`--fingerprint --json`、`--probe --json`、`--set-password --user <name>`、`--export-cert`）；其中设置密码**严格通过 `stdin` 管道传入**（严禁作为 CLI 参数，杜绝 `/proc/<pid>/cmdline` 或日志泄漏），内置“一键生成 16 位强随机密码”、双指纹复制及 `.rdp`/`.cer` 系统分享导出。
+- **`action.sh` 双模兜底**：点击模块卡片 Action 按钮时，若伴生 App 已安装则自动 `am start` 打开图形设置页，同时在控制台打印运行状态、监听 IP/端口与 TLS 双指纹（SHA-256 与 SHA-1）。
 
 ## 5. Rust 侧设计
 
@@ -335,7 +330,7 @@ sequenceDiagram
 - **M0 多 ROM 探测与真机可行性**：产出最小 `rdps-helper` 原型 + `rdpsd --probe`，在真机（一加 8 Pro）与多版本 Android 模拟器（API 30/33/35+）上验证：`shell` 降权、双路径捕获、MediaCodec 渐进降级硬编、`InputManager` 绝对鼠标注入与 `uinput` 回退、旋转监听与 `setDisplayPowerMode`。
 - **M1 协议地基（基于 `ironrdp-*` + `sspi`）**：完成 TLS + NLA/CredSSP 认证、MCS/GCC/Finalization、FastPath 输入与静态测试帧输出；`xfreerdp` 与 Windows `mstsc` 均可原生弹凭据框连通并验证输入生效。
 - **M2 高性能视频（M2 go/no-go 门槛）**：打通 `drdynvc` + `ironrdp-egfx`（ZGFX 分段 + AVC420）+ `MediaCodec` 零拷贝直通 + 居中映射 + GOP 安全背压 + 静止画面首帧；完成 Windows 10/11 `mstsc` AVC420 实测验收。
-- **M3 交互完善、模块管理与服务化**：完成无感旋转（含防粘键与退出恢复）、双光标消除、导航键与 Unicode 输入、`uinput` 回退、单客户端抢占、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`/`webroot/`）与 `.rdp`/`.cer` 导出；完成 AC-1 ~ AC-7 全部验收。
+- **M3 交互完善、Kotlin 伴生设置 App 与模块服务化**：完成无感旋转（含防粘键与退出恢复）、双光标消除、导航键与 Unicode 输入、`uinput` 回退、单客户端抢占、**Kotlin + Jetpack Compose 伴生配置 App（`rdps-manager.apk`）**、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`）与 `.rdp`/`.cer` 导出；完成 AC-1 ~ AC-7 全部验收。
 - **M4 演进（可选 P2）**：动态窗口自适应（`MS-RDPEDISP`）、自适应码率、多指触摸（`MS-RDPEI`）、音频/剪贴板/多客户端。
 
 ## 9. 风险与缓解

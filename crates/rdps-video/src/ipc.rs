@@ -6,6 +6,7 @@ pub const HEADER_LEN: usize = 24;
 
 pub const FLAG_KEYFRAME: u32 = 1 << 0;
 pub const FLAG_CODEC_CONFIG: u32 = 1 << 1;
+pub const FLAG_RAW_RGBA: u32 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]

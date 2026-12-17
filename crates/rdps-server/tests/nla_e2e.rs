@@ -1,0 +1,404 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use ironrdp_connector::sspi::generator::NetworkRequest;
+use ironrdp_connector::{
+    AudioPlaybackMode, BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectorError,
+    ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize, ServerName,
+};
+use ironrdp_core::{ReadCursor, decode_cursor, encode_vec};
+use ironrdp_pdu::Action;
+use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, UpdateCode};
+use ironrdp_pdu::gcc::{self, KeyboardType};
+use ironrdp_pdu::input::MousePdu;
+use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed};
+use rdps_common::{RdpsConfig, compute_nt_hash};
+use rdps_server::{ServerTlsIdentity, build_rdp_server};
+use rdps_video::SessionSourceConfig;
+use tokio::net::TcpStream;
+
+struct NoopNetworkClient;
+
+impl NetworkClient for NoopNetworkClient {
+    async fn send(&mut self, _req: &NetworkRequest) -> ConnectorResult<Vec<u8>> {
+        Err(ConnectorError::general(
+            "unexpected external KDC network request during NTLMv2 auth",
+        ))
+    }
+}
+
+fn make_client_config(
+    username: &str,
+    password: &str,
+    domain: Option<&str>,
+    enable_credssp: bool,
+) -> Config {
+    #[allow(deprecated)]
+    Config {
+        desktop_size: DesktopSize {
+            width: 1280,
+            height: 720,
+        },
+        monitor_layout: None,
+        desktop_scale_factor: 100,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        enable_tls: true,
+        enable_credssp,
+        enable_standard_rdp_security: false,
+        credentials: Credentials::UsernamePassword {
+            username: username.to_string(),
+            password: password.to_string(),
+        },
+        domain: domain.map(ToOwned::to_owned),
+        client_build: 26100,
+        client_name: "WIN11-TEST".to_string(),
+        keyboard_type: KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        keyboard_layout: 0x0409,
+        connection_type: gcc::ConnectionType::Lan,
+        ime_file_name: String::new(),
+        bitmap: Some(BitmapConfig {
+            lossy_compression: true,
+            color_depth: 32,
+            codecs: BitmapCodecs(Vec::new()),
+            drawing_orders: false,
+        }),
+        dig_product_id: String::new(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_string(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        platform: MajorPlatformType::WINDOWS,
+        hardware_id: None,
+        request_data: None,
+        autologon: true,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
+        performance_flags: PerformanceFlags::DISABLE_WALLPAPER,
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        compression_type: None,
+        enable_server_pointer: true,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: gcc::RdpVersion::V10_12,
+    }
+}
+
+#[derive(Debug, Default)]
+struct SessionVerificationSummary {
+    negotiated_width: u16,
+    negotiated_height: u16,
+    saw_hidden_pointer: bool,
+    frame_updates: usize,
+    total_frame_payload_bytes: usize,
+}
+
+async fn attempt_rdp_handshake(
+    addr: SocketAddr,
+    cfg: Config,
+) -> anyhow::Result<(
+    TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
+    ironrdp_connector::ConnectionResult,
+)> {
+    let tcp = TcpStream::connect(addr).await?;
+    let client_addr = tcp.local_addr()?;
+    let mut framed = TokioFramed::new(tcp);
+    let mut connector = ClientConnector::new(cfg, client_addr);
+
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
+    let tcp_stream = framed.into_inner_no_leftover();
+    let (tls_stream, server_cert) = ironrdp_tls::upgrade(tcp_stream, "localhost").await?;
+    let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+        .ok_or_else(|| anyhow::anyhow!("missing TLS server public key"))?
+        .to_vec();
+
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut tls_framed = TokioFramed::new(tls_stream);
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut tls_framed,
+        &mut NoopNetworkClient,
+        ServerName::new("localhost"),
+        server_pub_key,
+        None,
+    )
+    .await?;
+
+    match outcome {
+        ConnectionOutcome::Connected(res) => Ok((tls_framed, res)),
+        ConnectionOutcome::Redirected(_) => anyhow::bail!("unexpected server redirection"),
+    }
+}
+
+async fn verify_active_session_frames_and_input(
+    tls_framed: &mut TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
+    conn_res: &ironrdp_connector::ConnectionResult,
+    send_rotation_hotkey: bool,
+) -> anyhow::Result<SessionVerificationSummary> {
+    let mut summary = SessionVerificationSummary {
+        negotiated_width: conn_res.desktop_size.width,
+        negotiated_height: conn_res.desktop_size.height,
+        ..Default::default()
+    };
+
+    // 1. Read initial Fast-Path updates until we observe both `HiddenPointer` and >= 2 frame updates.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline
+        && (!summary.saw_hidden_pointer || summary.frame_updates < 2)
+    {
+        let (action, bytes) =
+            tokio::time::timeout(Duration::from_secs(3), tls_framed.read_pdu()).await??;
+        if action == Action::FastPath {
+            let mut cursor = ReadCursor::new(&bytes);
+            let _hdr: FastPathHeader = decode_cursor(&mut cursor)?;
+            let upd: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor)?;
+            match upd.update_code {
+                UpdateCode::HiddenPointer => {
+                    summary.saw_hidden_pointer = true;
+                }
+                UpdateCode::Bitmap | UpdateCode::SurfaceCommands => {
+                    summary.frame_updates += 1;
+                    summary.total_frame_payload_bytes += upd.data.len();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Send Fast-Path mouse move + left click inside centered viewport (640, 360) + keyboard key.
+    let mut events = vec![
+        FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::MOVE,
+            number_of_wheel_rotation_units: 0,
+            x_position: 640,
+            y_position: 360,
+        }),
+        FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::LEFT_BUTTON | PointerFlags::DOWN,
+            number_of_wheel_rotation_units: 0,
+            x_position: 640,
+            y_position: 360,
+        }),
+        FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::LEFT_BUTTON,
+            number_of_wheel_rotation_units: 0,
+            x_position: 640,
+            y_position: 360,
+        }),
+        // Esc -> Android KEYCODE_BACK
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x01),
+    ];
+
+    if send_rotation_hotkey {
+        // Ctrl+Alt+Shift+R
+        events.extend([
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1D), // LCtrl down
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38), // LAlt down
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A), // LShift down
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x13), // R down
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x13),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2A),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1D),
+        ]);
+    }
+
+    let fp_input = FastPathInput::new(events)?;
+    let encoded_input = encode_vec(&fp_input)?;
+    tls_framed.write_all(&encoded_input).await?;
+
+    // 3. Read at least one post-input frame update to prove session remains healthy.
+    let before = summary.frame_updates;
+    let post_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < post_deadline && summary.frame_updates <= before {
+        if let Ok(Ok((Action::FastPath, bytes))) =
+            tokio::time::timeout(Duration::from_millis(1500), tls_framed.read_pdu()).await
+        {
+            let mut cursor = ReadCursor::new(&bytes);
+            if decode_cursor::<FastPathHeader>(&mut cursor).is_ok()
+                && let Ok(upd) = decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor)
+                && matches!(
+                    upd.update_code,
+                    UpdateCode::Bitmap | UpdateCode::SurfaceCommands
+                )
+            {
+                summary.frame_updates += 1;
+                summary.total_frame_payload_bytes += upd.data.len();
+            }
+        } else {
+            break;
+        }
+    }
+
+    Ok(summary)
+}
+
+#[tokio::test]
+async fn e2e_nla_auth_domain_prefix_frames_and_fastpath_input() {
+    let tmp_dir = std::env::temp_dir().join(format!("rdps-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let tls = ServerTlsIdentity::load_or_generate(&cert_path, &key_path).unwrap();
+
+    let password = "M1TestPassword#2026";
+    let cfg = RdpsConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        username: "android".to_string(),
+        nt_hash: compute_nt_hash(password).unwrap(),
+        tls_cert: cert_path,
+        tls_key: key_path,
+        fps: 25,
+        ..RdpsConfig::default()
+    };
+    cfg.validate().unwrap();
+
+    let mut server = build_rdp_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &cfg,
+        tls,
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 25,
+        },
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let client_flow = async {
+        // Wait until listener binds ephemeral port.
+        let listen_addr = loop {
+            if let Ok(Some(addr)) = handle.local_addr().await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // 1. Legacy TLS-only client (no CredSSP/NLA) MUST be rejected at X.224 negotiation.
+        let no_nla_res = attempt_rdp_handshake(
+            listen_addr,
+            make_client_config("android", password, None, false),
+        )
+        .await;
+        assert!(
+            no_nla_res.is_err(),
+            "server must reject TLS-only client without CredSSP/NLA"
+        );
+
+        // 2. Wrong password MUST be rejected during CredSSP/NTLMv2 handshake.
+        let bad_pw_res = attempt_rdp_handshake(
+            listen_addr,
+            make_client_config("android", "WrongPassword123!", None, true),
+        )
+        .await;
+        assert!(
+            bad_pw_res.is_err(),
+            "server must reject wrong NTLMv2 password"
+        );
+
+        // 3. Valid password with Windows workstation domain prefix (`DESKTOP-WIN11\android`) MUST succeed
+        //    against the stored 32-hex `nt_hash` (`$NTLM$:<hex>`), deliver HidePointer + centered frames,
+        //    and handle Fast-Path input + seamless rotation without disconnecting!
+        let (mut tls_framed, conn_res) = attempt_rdp_handshake(
+            listen_addr,
+            make_client_config("android", password, Some("DESKTOP-WIN11"), true),
+        )
+        .await
+        .expect("valid NTLMv2 handshake with Windows domain prefix must succeed");
+
+        let summary = verify_active_session_frames_and_input(&mut tls_framed, &conn_res, true)
+            .await
+            .expect("active session frame & input verification must succeed");
+
+        assert_eq!(summary.negotiated_width, 1280);
+        assert_eq!(summary.negotiated_height, 720);
+        assert!(
+            summary.saw_hidden_pointer,
+            "expected Fast-Path HiddenPointer (SYSPTR_NULL) update"
+        );
+        assert!(
+            summary.frame_updates >= 3,
+            "expected initial + rotated frame updates, got {}",
+            summary.frame_updates
+        );
+        assert!(summary.total_frame_payload_bytes > 1024);
+
+        drop(tls_framed);
+        let _ = stop_tx.send(());
+    };
+
+    let server_flow = async {
+        tokio::select! {
+            res = server.run() => res.expect("server.run() exited with error"),
+            _ = stop_rx => {}
+        }
+    };
+
+    tokio::join!(server_flow, client_flow);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires live Android rdpsd endpoint in RDPS_LIVE_ADDR"]
+async fn live_target_rdp_session_smoke() {
+    let addr: SocketAddr = std::env::var("RDPS_LIVE_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:3389".to_string())
+        .parse()
+        .expect("invalid RDPS_LIVE_ADDR");
+    let user = std::env::var("RDPS_LIVE_USER").unwrap_or_else(|_| "android".to_string());
+    let pass = std::env::var("RDPS_LIVE_PASS").unwrap_or_else(|_| "EmuRdpPass#2026".to_string());
+
+    // 1. Verify wrong password is rejected by live Android rdpsd NLA
+    let bad = attempt_rdp_handshake(
+        addr,
+        make_client_config(&user, "DefinitelyWrongPass!", Some("WIN11-CLIENT"), true),
+    )
+    .await;
+    assert!(
+        bad.is_err(),
+        "live Android rdpsd must reject wrong password"
+    );
+
+    // 2. Authenticate with Windows domain prefix + valid password, verify live Android screen frames + input injection
+    let (mut tls_framed, conn_res) = attempt_rdp_handshake(
+        addr,
+        make_client_config(&user, &pass, Some("WIN11-CLIENT"), true),
+    )
+    .await
+    .expect("live Android rdpsd NLA handshake failed");
+
+    let summary = verify_active_session_frames_and_input(&mut tls_framed, &conn_res, false)
+        .await
+        .expect("live Android session stream & input verification failed");
+
+    println!("LIVE ANDROID RDP SESSION SUMMARY: {summary:?}");
+    assert_eq!(summary.negotiated_width, 1280);
+    assert_eq!(summary.negotiated_height, 720);
+    assert!(summary.saw_hidden_pointer);
+    assert!(
+        summary.frame_updates >= 2,
+        "expected live Android screen capture frames, got {summary:?}"
+    );
+    assert!(summary.total_frame_payload_bytes > 1000);
+}

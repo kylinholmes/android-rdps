@@ -1,0 +1,760 @@
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::num::{NonZeroU16, NonZeroUsize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use bytes::Bytes;
+use ironrdp_server::{
+    BitmapUpdate, ConnectionHandler, ConnectionInfo, ConnectionPolicy, Credentials, DesktopSize,
+    DisplayContext, DisplayUpdate, KeyboardEvent, MouseButton, MouseEvent, NStatusCode,
+    PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
+    RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerResult,
+};
+use rdps_common::{RdpsConfig, SingleClientPolicy};
+use rdps_gfx::{ViewportLayout, compute_viewport};
+use rdps_input::{
+    PressedKeyTracker, ScancodeKey, is_rotation_hotkey, map_client_pointer,
+    scancode_to_android_keycode,
+};
+use rdps_video::{
+    DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge, SessionEvent,
+    SessionSourceConfig,
+};
+
+use crate::guard::{ConnectionGuard, DEFAULT_HANDSHAKE_CONCURRENCY};
+use crate::tls::ServerTlsIdentity;
+
+const ANDROID_KEYCODE_BACK: i32 = 4;
+const ANDROID_META_SHIFT_ON: i32 = 0x01;
+const ANDROID_META_ALT_ON: i32 = 0x02;
+const ANDROID_META_CTRL_ON: i32 = 0x1000;
+
+const ANDROID_BUTTON_PRIMARY: i32 = 1;
+const ANDROID_BUTTON_SECONDARY: i32 = 2;
+const ANDROID_BUTTON_TERTIARY: i32 = 4;
+const ANDROID_BUTTON_FORWARD: i32 = 16;
+
+/// Builds a configured, NLA-enforced (`Hybrid` TLS + CredSSP/NTLMv2) `RdpServer` ready to `.run()`.
+pub fn build_rdp_server(
+    bind_addr: SocketAddr,
+    cfg: &RdpsConfig,
+    tls: ServerTlsIdentity,
+    source: SessionSourceConfig,
+) -> Result<RdpServer> {
+    if !cfg.is_credentials_configured() {
+        bail!("refusing to build RDP server without configured username and nt_hash");
+    }
+
+    let shared = Arc::new(Mutex::new(ActiveSessionState::default()));
+    let guard = ConnectionGuard::new(cfg.allowed_cidrs.clone(), DEFAULT_HANDSHAKE_CONCURRENCY);
+    let policy = match cfg.single_client_policy {
+        SingleClientPolicy::Preempt => ConnectionPolicy::Preempt,
+        SingleClientPolicy::Reject => ConnectionPolicy::Reject,
+    };
+
+    let mut server = RdpServer::builder()
+        .with_addr(bind_addr)
+        .with_hybrid(tls.acceptor, tls.pub_key)
+        .with_input_handler(AndroidRdpInput {
+            shared: shared.clone(),
+        })
+        .with_display_handler(AndroidRdpDisplay {
+            shared,
+            source,
+            desktop_size: DesktopSize {
+                width: 1280,
+                height: 720,
+            },
+            fps: cfg.fps.clamp(1, 30),
+            max_long_edge: cfg.max_long_edge.clamp(256, 4096),
+        })
+        .with_connection_policy(policy)
+        .with_honor_client_desktop_size(Some(DesktopSize {
+            width: 4096,
+            height: 4096,
+        }))
+        .with_connection_handler(Some(Box::new(GuardConnectionHandler {
+            guard,
+            last_peer_ip: None,
+        })))
+        .build();
+
+    let strict_domain = cfg
+        .strict_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    server.set_credentials(Some(Credentials {
+        username: cfg.username.trim().to_string(),
+        password: format!("$NTLM$:{}", cfg.nt_hash.trim()),
+        domain: strict_domain,
+    }));
+
+    Ok(server)
+}
+
+#[derive(Default)]
+struct ActiveSessionState {
+    viewport: Option<ViewportLayout>,
+    display_info: Option<DisplayInfoSnapshot>,
+    input_tx: Option<InputCommandSender>,
+    pressed_keys: PressedKeyTracker,
+    mouse_x: u16,
+    mouse_y: u16,
+    mouse_buttons: i32,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    lshift: bool,
+    rshift: bool,
+}
+
+impl ActiveSessionState {
+    fn is_ctrl_held(&self) -> bool {
+        self.lctrl || self.rctrl
+    }
+
+    fn is_alt_held(&self) -> bool {
+        self.lalt || self.ralt
+    }
+
+    fn is_shift_held(&self) -> bool {
+        self.lshift || self.rshift
+    }
+
+    fn meta_state(&self) -> i32 {
+        let mut meta = 0;
+        if self.is_shift_held() {
+            meta |= ANDROID_META_SHIFT_ON;
+        }
+        if self.is_alt_held() {
+            meta |= ANDROID_META_ALT_ON;
+        }
+        if self.is_ctrl_held() {
+            meta |= ANDROID_META_CTRL_ON;
+        }
+        meta
+    }
+
+    fn update_modifier(&mut self, code: u8, extended: bool, down: bool) {
+        match (code, extended) {
+            (0x1D, false) => self.lctrl = down,
+            (0x1D, true) => self.rctrl = down,
+            (0x38, false) => self.lalt = down,
+            (0x38, true) => self.ralt = down,
+            (0x2A, false) => self.lshift = down,
+            (0x36, false) => self.rshift = down,
+            _ => {}
+        }
+    }
+
+    fn flush_held_keys(&mut self) {
+        if let Some(tx) = &self.input_tx {
+            for key in self.pressed_keys.drain_for_release() {
+                if let Some(keycode) = scancode_to_android_keycode(key.code, key.extended) {
+                    tx.send(InputCommand::Key {
+                        keycode,
+                        down: false,
+                        meta: 0,
+                    });
+                }
+            }
+        } else {
+            let _ = self.pressed_keys.drain_for_release();
+        }
+        self.lctrl = false;
+        self.rctrl = false;
+        self.lalt = false;
+        self.ralt = false;
+        self.lshift = false;
+        self.rshift = false;
+    }
+
+    fn clear_session(&mut self) {
+        self.flush_held_keys();
+        self.mouse_buttons = 0;
+        self.viewport = None;
+        self.display_info = None;
+        self.input_tx = None;
+    }
+}
+
+struct GuardConnectionHandler {
+    guard: ConnectionGuard,
+    last_peer_ip: Option<IpAddr>,
+}
+
+impl ConnectionHandler for GuardConnectionHandler {
+    fn on_accept(&mut self, peer: SocketAddr) -> bool {
+        if !self.guard.is_ip_allowed(peer.ip()) {
+            tracing::warn!(%peer, "rejected TCP connection outside allowed_cidrs");
+            return false;
+        }
+        self.last_peer_ip = Some(peer.ip());
+        true
+    }
+
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<NStatusCode> {
+        self.last_peer_ip = Some(peer.ip());
+        if let Some(rem_secs) = self.guard.remaining_lockout_secs(peer.ip(), Instant::now()) {
+            tracing::warn!(
+                %peer,
+                retry_after_secs = rem_secs,
+                "refusing NLA logon with ACCOUNT_LOCKED_OUT due to failed-auth backoff"
+            );
+            return Some(NStatusCode::ACCOUNT_LOCKED_OUT);
+        }
+        None
+    }
+
+    fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
+        if let Some(ip) = self.last_peer_ip {
+            if success {
+                self.guard.record_auth_success(ip);
+                tracing::info!(peer_ip = %ip, "CredSSP/NLA authentication succeeded");
+            } else {
+                self.guard.record_auth_failure(ip, Instant::now());
+                tracing::warn!(
+                    peer_ip = %ip,
+                    reason = reason.unwrap_or("unknown"),
+                    "CredSSP/NLA authentication failed"
+                );
+            }
+        }
+    }
+
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        tracing::info!(
+            peer = ?info.peer_addr,
+            client_name = %info.client_name,
+            client_build = info.client_build,
+            auto_reconnect = info.auto_reconnect,
+            "RDP session activated"
+        );
+    }
+
+    fn on_disconnected(
+        &mut self,
+        peer: SocketAddr,
+        duration: Duration,
+        error: Option<&ServerError>,
+    ) -> PostConnectionAction {
+        tracing::info!(
+            %peer,
+            duration_ms = duration.as_millis(),
+            error = ?error.map(ToString::to_string),
+            "RDP session disconnected"
+        );
+        PostConnectionAction::Continue
+    }
+}
+
+struct AndroidRdpDisplay {
+    shared: Arc<Mutex<ActiveSessionState>>,
+    source: SessionSourceConfig,
+    desktop_size: DesktopSize,
+    fps: u32,
+    max_long_edge: u32,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for AndroidRdpDisplay {
+    async fn size(&mut self) -> DesktopSize {
+        self.desktop_size
+    }
+
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        let clamped = DesktopSize {
+            width: client_size.width.clamp(256, 4096),
+            height: client_size.height.clamp(256, 4096),
+        };
+        tracing::info!(
+            requested_w = client_size.width,
+            requested_h = client_size.height,
+            adopted_w = clamped.width,
+            adopted_h = clamped.height,
+            "negotiated client desktop canvas size"
+        );
+        self.desktop_size = clamped;
+        clamped
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        false
+    }
+
+    async fn updates(
+        &mut self,
+        _ctx: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        let bridge = SessionBridge::start(&self.source).await.map_err(|err| {
+            ServerError::reason("failed to start session bridge", format!("{err:#}"))
+        })?;
+
+        let disp = bridge.initial_display;
+        let vp = compute_safe_viewport(self.desktop_size, disp, self.max_long_edge);
+
+        tracing::info!(
+            helper_mode = %bridge.spawn_mode,
+            logical_w = disp.logical_width,
+            logical_h = disp.logical_height,
+            rotation = disp.rotation,
+            canvas_w = vp.desktop_w,
+            canvas_h = vp.desktop_h,
+            video_w = vp.video_w,
+            video_h = vp.video_h,
+            origin_x = vp.origin_x,
+            origin_y = vp.origin_y,
+            "session bridge started post-NLA; beginning centered frame stream"
+        );
+
+        bridge
+            .start_rgba(vp.video_w, vp.video_h, self.fps)
+            .await
+            .map_err(|err| {
+                ServerError::reason("failed to start RGBA capture", format!("{err:#}"))
+            })?;
+
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.clear_session();
+            st.viewport = Some(vp);
+            st.display_info = Some(disp);
+            st.input_tx = Some(bridge.input_sender());
+        }
+
+        let mut pending = VecDeque::with_capacity(2);
+        pending.push_back(DisplayUpdate::HidePointer);
+        if let Some(black) = make_black_canvas(self.desktop_size.width, self.desktop_size.height) {
+            pending.push_back(DisplayUpdate::Bitmap(black));
+        }
+
+        Ok(Box::new(AndroidDisplayUpdates {
+            shared: self.shared.clone(),
+            bridge,
+            desktop_size: self.desktop_size,
+            viewport: vp,
+            fps: self.fps,
+            max_long_edge: self.max_long_edge,
+            pending,
+        }))
+    }
+}
+
+struct AndroidDisplayUpdates {
+    shared: Arc<Mutex<ActiveSessionState>>,
+    bridge: SessionBridge,
+    desktop_size: DesktopSize,
+    viewport: ViewportLayout,
+    fps: u32,
+    max_long_edge: u32,
+    pending: VecDeque<DisplayUpdate>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        loop {
+            if let Some(up) = self.pending.pop_front() {
+                return Ok(Some(up));
+            }
+
+            let Some(ev) = self.bridge.next_event().await else {
+                return Ok(None);
+            };
+
+            match ev {
+                SessionEvent::DisplayChanged(new_disp) => {
+                    let vp = compute_safe_viewport(self.desktop_size, new_disp, self.max_long_edge);
+                    self.viewport = vp;
+                    {
+                        let mut st = self.shared.lock().unwrap();
+                        st.viewport = Some(vp);
+                        st.display_info = Some(new_disp);
+                    }
+                    self.bridge.request_rgba(vp.video_w, vp.video_h, self.fps);
+                    tracing::info!(
+                        rotation = new_disp.rotation,
+                        logical_w = new_disp.logical_width,
+                        logical_h = new_disp.logical_height,
+                        video_w = vp.video_w,
+                        video_h = vp.video_h,
+                        origin_x = vp.origin_x,
+                        origin_y = vp.origin_y,
+                        "seamless orientation update within existing RDP desktop canvas"
+                    );
+                    if let Some(black) =
+                        make_black_canvas(self.desktop_size.width, self.desktop_size.height)
+                    {
+                        return Ok(Some(DisplayUpdate::Bitmap(black)));
+                    }
+                }
+                SessionEvent::RgbaFrame(frame) => {
+                    if frame.width != self.viewport.video_w || frame.height != self.viewport.video_h
+                    {
+                        continue;
+                    }
+                    let (Some(w), Some(h), Some(stride)) = (
+                        NonZeroU16::new(frame.width as u16),
+                        NonZeroU16::new(frame.height as u16),
+                        NonZeroUsize::new((frame.width as usize) * 4),
+                    ) else {
+                        continue;
+                    };
+
+                    return Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
+                        x: self.viewport.origin_x as u16,
+                        y: self.viewport.origin_y as u16,
+                        width: w,
+                        height: h,
+                        format: PixelFormat::RgbA32,
+                        data: frame.data,
+                        stride,
+                    })));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AndroidDisplayUpdates {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.clear_session();
+        }
+    }
+}
+
+struct AndroidRdpInput {
+    shared: Arc<Mutex<ActiveSessionState>>,
+}
+
+impl RdpServerInputHandler for AndroidRdpInput {
+    fn keyboard(&mut self, event: KeyboardEvent) {
+        let mut st = self.shared.lock().unwrap();
+        match event {
+            KeyboardEvent::Pressed {
+                code,
+                extended,
+                extended1,
+            } => {
+                if extended1 {
+                    return;
+                }
+                st.update_modifier(code, extended, true);
+                if is_rotation_hotkey(
+                    code,
+                    extended,
+                    st.is_ctrl_held(),
+                    st.is_alt_held(),
+                    st.is_shift_held(),
+                ) {
+                    tracing::info!(
+                        "intercepted Ctrl+Alt+Shift+R rotation shortcut; flushing modifiers and rotating"
+                    );
+                    st.flush_held_keys();
+                    if let Some(tx) = &st.input_tx {
+                        tx.send(InputCommand::Rotate);
+                    }
+                    return;
+                }
+
+                st.pressed_keys.on_key_down(ScancodeKey { code, extended });
+                let meta = st.meta_state();
+                if let (Some(tx), Some(keycode)) =
+                    (&st.input_tx, scancode_to_android_keycode(code, extended))
+                {
+                    tx.send(InputCommand::Key {
+                        keycode,
+                        down: true,
+                        meta,
+                    });
+                }
+            }
+            KeyboardEvent::Released {
+                code,
+                extended,
+                extended1,
+            } => {
+                if extended1 {
+                    return;
+                }
+                st.update_modifier(code, extended, false);
+                st.pressed_keys.on_key_up(ScancodeKey { code, extended });
+                let meta = st.meta_state();
+                if let (Some(tx), Some(keycode)) =
+                    (&st.input_tx, scancode_to_android_keycode(code, extended))
+                {
+                    tx.send(InputCommand::Key {
+                        keycode,
+                        down: false,
+                        meta,
+                    });
+                }
+            }
+            KeyboardEvent::UnicodePressed(code_unit) => {
+                if let Some(tx) = &st.input_tx {
+                    tx.send(InputCommand::Unicode { code_unit });
+                }
+            }
+            KeyboardEvent::UnicodeReleased(_) | KeyboardEvent::Synchronize(_) => {}
+        }
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        let mut st = self.shared.lock().unwrap();
+        let (Some(vp), Some(disp), Some(tx)) = (st.viewport, st.display_info, st.input_tx.clone())
+        else {
+            return;
+        };
+
+        match event {
+            MouseEvent::Move { x, y } => {
+                st.mouse_x = x;
+                st.mouse_y = y;
+                if let Some((lx, ly)) = map_client_pointer(
+                    x as i32,
+                    y as i32,
+                    vp,
+                    disp.logical_width,
+                    disp.logical_height,
+                    false,
+                ) {
+                    tx.send(InputCommand::Mouse {
+                        op: "move",
+                        x: lx,
+                        y: ly,
+                        buttons: st.mouse_buttons,
+                        btn: 0,
+                        vscroll: 0,
+                        hscroll: 0,
+                    });
+                }
+            }
+            MouseEvent::RelMove { x, y } => {
+                let nx = (st.mouse_x as i32 + x).clamp(0, (vp.desktop_w as i32) - 1) as u16;
+                let ny = (st.mouse_y as i32 + y).clamp(0, (vp.desktop_h as i32) - 1) as u16;
+                st.mouse_x = nx;
+                st.mouse_y = ny;
+                if let Some((lx, ly)) = map_client_pointer(
+                    nx as i32,
+                    ny as i32,
+                    vp,
+                    disp.logical_width,
+                    disp.logical_height,
+                    false,
+                ) {
+                    tx.send(InputCommand::Mouse {
+                        op: "move",
+                        x: lx,
+                        y: ly,
+                        buttons: st.mouse_buttons,
+                        btn: 0,
+                        vscroll: 0,
+                        hscroll: 0,
+                    });
+                }
+            }
+            MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                st.mouse_x = x;
+                st.mouse_y = y;
+                dispatch_mouse_button(&mut st, &tx, vp, disp, x as i32, y as i32, button, pressed);
+            }
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let nx = (st.mouse_x as i32 + x).clamp(0, (vp.desktop_w as i32) - 1) as u16;
+                let ny = (st.mouse_y as i32 + y).clamp(0, (vp.desktop_h as i32) - 1) as u16;
+                st.mouse_x = nx;
+                st.mouse_y = ny;
+                dispatch_mouse_button(
+                    &mut st, &tx, vp, disp, nx as i32, ny as i32, button, pressed,
+                );
+            }
+            MouseEvent::VerticalScroll { value } => {
+                if let Some((lx, ly)) = map_client_pointer(
+                    st.mouse_x as i32,
+                    st.mouse_y as i32,
+                    vp,
+                    disp.logical_width,
+                    disp.logical_height,
+                    false,
+                ) {
+                    tx.send(InputCommand::Mouse {
+                        op: "scroll",
+                        x: lx,
+                        y: ly,
+                        buttons: st.mouse_buttons,
+                        btn: 0,
+                        vscroll: value as i32,
+                        hscroll: 0,
+                    });
+                }
+            }
+            MouseEvent::HorizontalScroll { value } => {
+                if let Some((lx, ly)) = map_client_pointer(
+                    st.mouse_x as i32,
+                    st.mouse_y as i32,
+                    vp,
+                    disp.logical_width,
+                    disp.logical_height,
+                    false,
+                ) {
+                    tx.send(InputCommand::Mouse {
+                        op: "scroll",
+                        x: lx,
+                        y: ly,
+                        buttons: st.mouse_buttons,
+                        btn: 0,
+                        vscroll: 0,
+                        hscroll: value as i32,
+                    });
+                }
+            }
+            MouseEvent::Scroll { x, y } => {
+                if let Some((lx, ly)) = map_client_pointer(
+                    st.mouse_x as i32,
+                    st.mouse_y as i32,
+                    vp,
+                    disp.logical_width,
+                    disp.logical_height,
+                    false,
+                ) {
+                    tx.send(InputCommand::Mouse {
+                        op: "scroll",
+                        x: lx,
+                        y: ly,
+                        buttons: st.mouse_buttons,
+                        btn: 0,
+                        vscroll: y,
+                        hscroll: x,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_mouse_button(
+    st: &mut ActiveSessionState,
+    tx: &InputCommandSender,
+    vp: ViewportLayout,
+    disp: DisplayInfoSnapshot,
+    mx: i32,
+    my: i32,
+    button: MouseButton,
+    pressed: bool,
+) {
+    if button == MouseButton::X1 {
+        tx.send(InputCommand::Key {
+            keycode: ANDROID_KEYCODE_BACK,
+            down: pressed,
+            meta: st.meta_state(),
+        });
+        return;
+    }
+
+    let btn_bit = match button {
+        MouseButton::Left => ANDROID_BUTTON_PRIMARY,
+        MouseButton::Right => ANDROID_BUTTON_SECONDARY,
+        MouseButton::Middle => ANDROID_BUTTON_TERTIARY,
+        MouseButton::X2 => ANDROID_BUTTON_FORWARD,
+        _ => return,
+    };
+
+    if pressed {
+        let Some((lx, ly)) =
+            map_client_pointer(mx, my, vp, disp.logical_width, disp.logical_height, true)
+        else {
+            return;
+        };
+        st.mouse_buttons |= btn_bit;
+        tx.send(InputCommand::Mouse {
+            op: "down",
+            x: lx,
+            y: ly,
+            buttons: st.mouse_buttons,
+            btn: btn_bit,
+            vscroll: 0,
+            hscroll: 0,
+        });
+    } else {
+        let was_down = (st.mouse_buttons & btn_bit) != 0;
+        st.mouse_buttons &= !btn_bit;
+        if !was_down {
+            return;
+        }
+        if let Some((lx, ly)) =
+            map_client_pointer(mx, my, vp, disp.logical_width, disp.logical_height, false)
+        {
+            tx.send(InputCommand::Mouse {
+                op: "up",
+                x: lx,
+                y: ly,
+                buttons: st.mouse_buttons,
+                btn: btn_bit,
+                vscroll: 0,
+                hscroll: 0,
+            });
+        }
+    }
+}
+
+fn compute_safe_viewport(
+    desktop: DesktopSize,
+    disp: DisplayInfoSnapshot,
+    max_long_edge: u32,
+) -> ViewportLayout {
+    compute_viewport(
+        desktop.width as u32,
+        desktop.height as u32,
+        disp.logical_width.max(16),
+        disp.logical_height.max(16),
+        max_long_edge.max(256),
+        16,
+        16,
+    )
+    .unwrap_or(ViewportLayout {
+        desktop_w: desktop.width as u32,
+        desktop_h: desktop.height as u32,
+        video_w: ((desktop.width as u32) / 16).max(1) * 16,
+        video_h: ((desktop.height as u32) / 16).max(1) * 16,
+        origin_x: 0,
+        origin_y: 0,
+    })
+}
+
+fn make_black_canvas(width: u16, height: u16) -> Option<BitmapUpdate> {
+    let w = NonZeroU16::new(width)?;
+    let h = NonZeroU16::new(height)?;
+    let stride = NonZeroUsize::new((width as usize) * 4)?;
+    let total_pixels = (width as usize) * (height as usize);
+    let mut rgba = vec![0u8; total_pixels * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
+    Some(BitmapUpdate {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        format: PixelFormat::RgbA32,
+        data: Bytes::from(rgba),
+        stride,
+    })
+}

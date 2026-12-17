@@ -44,7 +44,7 @@ pub async fn run_helper_probe(
 /// Copies `rdps-helper.dex` into `/data/local/tmp/rdpsd/rdps-helper.dex` owned by `root:shell`
 /// (`0750` dir, `0640` file) when running as root on Android so UID 2000 (`shell`) can load
 /// `CLASSPATH` even when the source module lives inside `/data/adb` (`0700 root:root`).
-fn stage_helper_dex_for_runtime(source_dex: &Path) -> Result<PathBuf> {
+pub(crate) fn stage_helper_dex_for_runtime(source_dex: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "android")]
     {
         use std::fs;
@@ -83,7 +83,7 @@ fn stage_helper_dex_for_runtime(source_dex: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "android")]
-fn chown_path(path: &Path, uid: u32, gid: u32) {
+pub(crate) fn chown_path(path: &Path, uid: u32, gid: u32) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
@@ -172,7 +172,7 @@ async fn spawn_probe_once(
 }
 
 #[cfg(unix)]
-fn configure_child_process(drop_to_shell: bool) -> std::io::Result<()> {
+pub(crate) fn configure_child_process(drop_to_shell: bool) -> std::io::Result<()> {
     // SAFETY: Async-signal-safe syscalls inside forked child before execve.
     unsafe {
         if drop_to_shell && libc::geteuid() == 0 {
