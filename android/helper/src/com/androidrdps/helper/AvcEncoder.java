@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Bundle;
 import android.view.Surface;
 
 import java.nio.ByteBuffer;
@@ -50,6 +51,188 @@ public final class AvcEncoder {
         public int firstIdrBytes;
         public long firstIdrLatencyMs;
         public String detail;
+    }
+
+    public static final class StreamingSession implements AutoCloseable {
+        public final MediaCodec codec;
+        public final Surface inputSurface;
+        public final DisplayCapture.CaptureHandle capture;
+        public final String encoderName;
+        public final boolean hardware;
+        public final String fallbackTier;
+        public final String captureBackend;
+        public final int width;
+        public final int height;
+
+        public StreamingSession(
+                MediaCodec codec,
+                Surface inputSurface,
+                DisplayCapture.CaptureHandle capture,
+                String encoderName,
+                boolean hardware,
+                String fallbackTier,
+                String captureBackend,
+                int width,
+                int height) {
+            this.codec = codec;
+            this.inputSurface = inputSurface;
+            this.capture = capture;
+            this.encoderName = encoderName;
+            this.hardware = hardware;
+            this.fallbackTier = fallbackTier;
+            this.captureBackend = captureBackend;
+            this.width = width;
+            this.height = height;
+        }
+
+        public void requestSyncFrame() {
+            try {
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                codec.setParameters(params);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                capture.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                codec.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                codec.release();
+            } catch (Throwable ignored) {
+            }
+            try {
+                inputSurface.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static int[] queryPreferredAlignment(boolean allowSoftware) {
+        List<CodecSummary> encoders = listAvcEncoders();
+        CodecSummary chosen = null;
+        boolean hasHw = false;
+        for (CodecSummary c : encoders) {
+            if (c.supportsSurfaceInput && c.hardware) {
+                chosen = c;
+                hasHw = true;
+                break;
+            }
+        }
+        if (chosen == null && allowSoftware) {
+            for (CodecSummary c : encoders) {
+                if (c.supportsSurfaceInput) {
+                    chosen = c;
+                    break;
+                }
+            }
+        }
+        int alignW = chosen != null ? lcm(Math.max(1, chosen.widthAlignment), 16) : 16;
+        int alignH = chosen != null ? lcm(Math.max(1, chosen.heightAlignment), 16) : 16;
+        return new int[]{alignW, alignH, hasHw ? 1 : 0};
+    }
+
+    public static StreamingSession openStreamingSession(
+            DisplayCapture.DisplaySnapshot snap,
+            int width,
+            int height,
+            int fps,
+            int bitrateBps,
+            int iFrameIntervalSec,
+            boolean allowSoftware) throws Exception {
+        List<CodecSummary> encoders = listAvcEncoders();
+        List<CodecSummary> candidates = new ArrayList<>();
+        for (CodecSummary c : encoders) {
+            if (c.supportsSurfaceInput && c.hardware) {
+                candidates.add(c);
+            }
+        }
+        if (allowSoftware) {
+            for (CodecSummary c : encoders) {
+                if (c.supportsSurfaceInput && !c.hardware) {
+                    candidates.add(c);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            throw new IllegalStateException("no eligible Surface-input video/avc encoder available");
+        }
+
+        String[] tierNames = new String[]{"tier1_lowlatency_cbr", "tier2_standard_cbr", "tier3_standard_vbr"};
+        StringBuilder errors = new StringBuilder();
+
+        for (CodecSummary candidate : candidates) {
+            for (int tier = 0; tier < tierNames.length; tier++) {
+                MediaCodec codec = null;
+                Surface inputSurface = null;
+                DisplayCapture.CaptureHandle capture = null;
+                try {
+                    codec = MediaCodec.createByCodecName(candidate.name);
+                    MediaFormat fmt = buildFormat(
+                            width,
+                            height,
+                            Math.max(1, Math.min(120, fps)),
+                            Math.max(200_000, bitrateBps),
+                            Math.max(1, iFrameIntervalSec),
+                            tier);
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    inputSurface = codec.createInputSurface();
+                    codec.start();
+                    capture = DisplayCapture.openBestCapture(
+                            "rdpsd-egfx-avc420", snap, width, height, inputSurface);
+                    return new StreamingSession(
+                            codec,
+                            inputSurface,
+                            capture,
+                            candidate.name,
+                            candidate.hardware,
+                            tierNames[tier],
+                            capture.backendName(),
+                            width,
+                            height);
+                } catch (Throwable t) {
+                    if (capture != null) {
+                        try {
+                            capture.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (codec != null) {
+                        try {
+                            codec.stop();
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            codec.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (inputSurface != null) {
+                        try {
+                            inputSurface.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (errors.length() > 0) {
+                        errors.append(" | ");
+                    }
+                    errors.append(candidate.name)
+                            .append('[')
+                            .append(tierNames[tier])
+                            .append("]: ")
+                            .append(DisplayCapture.unwrapMessage(t));
+                }
+            }
+        }
+
+        throw new IllegalStateException("all AVC Surface encoders failed: " + errors);
     }
 
     public static List<CodecSummary> listAvcEncoders() {
@@ -139,7 +322,7 @@ public final class AvcEncoder {
                 try {
                     long startMs = System.currentTimeMillis();
                     codec = MediaCodec.createByCodecName(candidate.name);
-                    MediaFormat fmt = buildFormat(target[0], target[1], 30, 4_000_000, tier);
+                    MediaFormat fmt = buildFormat(target[0], target[1], 30, 4_000_000, 2, tier);
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     inputSurface = codec.createInputSurface();
                     codec.start();
@@ -236,14 +419,14 @@ public final class AvcEncoder {
         return res;
     }
 
-    private static MediaFormat buildFormat(int w, int h, int fps, int bitrate, int tier) {
+    private static MediaFormat buildFormat(int w, int h, int fps, int bitrate, int iFrameIntervalSec, int tier) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MIME_AVC, w, h);
         fmt.setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
         fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
 
@@ -267,7 +450,7 @@ public final class AvcEncoder {
         return fmt;
     }
 
-    private static byte[] extractCsdFromFormat(MediaFormat fmt) {
+    static byte[] extractCsdFromFormat(MediaFormat fmt) {
         if (fmt == null) {
             return null;
         }
@@ -291,7 +474,7 @@ public final class AvcEncoder {
         return combined;
     }
 
-    private static byte[] ensureSpsPpsPrepended(byte[] au, byte[] cachedCsd, MediaFormat fmt) {
+    static byte[] ensureSpsPpsPrepended(byte[] au, byte[] cachedCsd, MediaFormat fmt) {
         if (containsNalType(au, 7) && containsNalType(au, 8)) {
             return au;
         }
@@ -305,7 +488,7 @@ public final class AvcEncoder {
         return merged;
     }
 
-    private static boolean containsNalType(byte[] data, int targetNalType) {
+    static boolean containsNalType(byte[] data, int targetNalType) {
         for (int i = 0; i + 3 < data.length; i++) {
             int nalOff = -1;
             if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
@@ -336,7 +519,7 @@ public final class AvcEncoder {
         return Math.max(1, a);
     }
 
-    private static int lcm(int a, int b) {
+    static int lcm(int a, int b) {
         return (a / gcd(a, b)) * b;
     }
 

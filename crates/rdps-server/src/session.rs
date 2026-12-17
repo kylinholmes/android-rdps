@@ -6,25 +6,33 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use ironrdp_egfx::server::FrameSubmissionError;
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, ConnectionPolicy, Credentials, DesktopSize,
-    DisplayContext, DisplayUpdate, KeyboardEvent, MouseButton, MouseEvent, NStatusCode,
-    PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerHandle, RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerResult,
+    DisplayContext, DisplayUpdate, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent,
+    NStatusCode, PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerError,
+    ServerErrorExt as _, ServerResult,
 };
 use rdps_common::{RdpsConfig, SingleClientPolicy};
-use rdps_gfx::{ViewportLayout, compute_viewport};
+use rdps_gfx::{FrameDecision, GopBackpressureGate, ViewportLayout, compute_viewport};
 use rdps_input::{
     ANDROID_KEYCODE_BACK, InterceptedShortcut, ModifierState, PressedKeyTracker, ScancodeKey,
     ShortcutBindings, map_client_pointer, scancode_to_android_keycode,
 };
 use rdps_video::{
-    DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge, SessionEvent,
-    SessionSourceConfig,
+    AvcFramePacket, DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge,
+    SessionEvent, SessionSourceConfig,
 };
+use tokio::sync::watch;
 
+use crate::egfx::{
+    AndroidGfxFactory, EgfxSignalHub, configure_egfx_viewport_surface, submit_egfx_avc420_au,
+};
 use crate::guard::{ConnectionGuard, DEFAULT_HANDSHAKE_CONCURRENCY};
 use crate::tls::ServerTlsIdentity;
+
+const DEFAULT_MAX_FRAMES_IN_FLIGHT: u32 = 5;
 
 const ANDROID_META_SHIFT_ON: i32 = 0x01;
 const ANDROID_META_ALT_ON: i32 = 0x02;
@@ -51,6 +59,11 @@ impl LiveReloadHandle {
             let mut st = self.shared.lock().unwrap();
             st.shortcuts = shortcuts;
             st.mouse_back_button = cfg.mouse_back_button;
+            st.fps = cfg.fps.clamp(1, 120);
+            st.bitrate_kbps = cfg.bitrate_kbps.clamp(200, 100_000);
+            st.max_long_edge = cfg.max_long_edge.clamp(256, 4096);
+            st.keyframe_interval_s = cfg.keyframe_interval_s.clamp(1, 60);
+            st.allow_software_encoder = cfg.allow_software_encoder;
         }
 
         if cfg.is_credentials_configured() {
@@ -82,7 +95,8 @@ pub fn parse_shortcuts_from_config(cfg: &RdpsConfig) -> Result<ShortcutBindings>
     .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Builds a configured, NLA-enforced (`Hybrid` TLS + CredSSP/NTLMv2) `RdpServer` and its [`LiveReloadHandle`].
+/// Builds a configured, NLA-enforced (`Hybrid` TLS + CredSSP/NTLMv2) `RdpServer` with
+/// zero-copy `RDPGFX AVC420` hardware H.264 video pipeline enabled.
 pub fn build_rdp_server(
     bind_addr: SocketAddr,
     cfg: &RdpsConfig,
@@ -97,6 +111,11 @@ pub fn build_rdp_server(
     let shared = Arc::new(Mutex::new(ActiveSessionState {
         shortcuts,
         mouse_back_button: cfg.mouse_back_button,
+        fps: cfg.fps.clamp(1, 120),
+        bitrate_kbps: cfg.bitrate_kbps.clamp(200, 100_000),
+        max_long_edge: cfg.max_long_edge.clamp(256, 4096),
+        keyframe_interval_s: cfg.keyframe_interval_s.clamp(1, 60),
+        allow_software_encoder: cfg.allow_software_encoder,
         ..ActiveSessionState::default()
     }));
     let guard = ConnectionGuard::new(cfg.allowed_cidrs.clone(), DEFAULT_HANDSHAKE_CONCURRENCY);
@@ -104,6 +123,8 @@ pub fn build_rdp_server(
         SingleClientPolicy::Preempt => ConnectionPolicy::Preempt,
         SingleClientPolicy::Reject => ConnectionPolicy::Reject,
     };
+
+    let egfx_hub = EgfxSignalHub::new();
 
     let mut server = RdpServer::builder()
         .with_addr(bind_addr)
@@ -114,13 +135,17 @@ pub fn build_rdp_server(
         .with_display_handler(AndroidRdpDisplay {
             shared: shared.clone(),
             source,
+            egfx_hub: egfx_hub.clone(),
             desktop_size: DesktopSize {
                 width: 1280,
                 height: 720,
             },
-            fps: cfg.fps.clamp(1, 30),
-            max_long_edge: cfg.max_long_edge.clamp(256, 4096),
         })
+        .with_gfx_factory(Some(Box::new(AndroidGfxFactory::new(
+            egfx_hub.clone(),
+            DEFAULT_MAX_FRAMES_IN_FLIGHT,
+        ))))
+        .with_egfx_core_frame_ack_limit(true)
         .with_connection_policy(policy)
         .with_honor_client_desktop_size(Some(DesktopSize {
             width: 4096,
@@ -131,6 +156,8 @@ pub fn build_rdp_server(
             last_peer_ip: None,
         })))
         .build();
+
+    egfx_hub.set_event_sender(server.event_sender().clone());
 
     let strict_domain = cfg
         .strict_domain
@@ -156,6 +183,11 @@ pub fn build_rdp_server(
 struct ActiveSessionState {
     shortcuts: ShortcutBindings,
     mouse_back_button: bool,
+    fps: u32,
+    bitrate_kbps: u32,
+    max_long_edge: u32,
+    keyframe_interval_s: u32,
+    allow_software_encoder: bool,
     viewport: Option<ViewportLayout>,
     display_info: Option<DisplayInfoSnapshot>,
     input_tx: Option<InputCommandSender>,
@@ -178,6 +210,11 @@ impl Default for ActiveSessionState {
         Self {
             shortcuts: ShortcutBindings::default(),
             mouse_back_button: true,
+            fps: 30,
+            bitrate_kbps: 8000,
+            max_long_edge: 1920,
+            keyframe_interval_s: 2,
+            allow_software_encoder: false,
             viewport: None,
             display_info: None,
             input_tx: None,
@@ -357,9 +394,8 @@ impl ConnectionHandler for GuardConnectionHandler {
 struct AndroidRdpDisplay {
     shared: Arc<Mutex<ActiveSessionState>>,
     source: SessionSourceConfig,
+    egfx_hub: EgfxSignalHub,
     desktop_size: DesktopSize,
-    fps: u32,
-    max_long_edge: u32,
 }
 
 #[async_trait::async_trait]
@@ -390,17 +426,33 @@ impl RdpServerDisplay for AndroidRdpDisplay {
 
     async fn updates(
         &mut self,
-        _ctx: DisplayContext,
+        ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        let (fps, bitrate_kbps, max_long_edge, keyframe_interval_s, allow_sw) = {
+            let st = self.shared.lock().unwrap();
+            (
+                st.fps,
+                st.bitrate_kbps,
+                st.max_long_edge,
+                st.keyframe_interval_s,
+                st.allow_software_encoder,
+            )
+        };
+
         let bridge = SessionBridge::start(&self.source).await.map_err(|err| {
             ServerError::reason("failed to start session bridge", format!("{err:#}"))
         })?;
 
         let disp = bridge.initial_display;
-        let vp = compute_safe_viewport(self.desktop_size, disp, self.max_long_edge);
+        let vp = compute_safe_viewport(self.desktop_size, disp, max_long_edge);
+        let client_advertised_egfx = ctx.gfx_handle.is_some();
 
         tracing::info!(
             helper_mode = %bridge.spawn_mode,
+            egfx_pipeline = client_advertised_egfx,
+            has_hw_avc = disp.has_hw_avc,
+            align_w = disp.align_w,
+            align_h = disp.align_h,
             logical_w = disp.logical_width,
             logical_h = disp.logical_height,
             rotation = disp.rotation,
@@ -410,15 +462,56 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             video_h = vp.video_h,
             origin_x = vp.origin_x,
             origin_y = vp.origin_y,
-            "session bridge started post-NLA; beginning centered frame stream"
+            "session bridge started post-NLA"
         );
 
-        bridge
-            .start_rgba(vp.video_w, vp.video_h, self.fps)
-            .await
-            .map_err(|err| {
-                ServerError::reason("failed to start RGBA capture", format!("{err:#}"))
-            })?;
+        let mut pending = VecDeque::with_capacity(2);
+        pending.push_back(DisplayUpdate::HidePointer);
+
+        let mode = if let Some(gfx_handle) = ctx.gfx_handle {
+            bridge
+                .start_avc(
+                    vp.video_w,
+                    vp.video_h,
+                    fps,
+                    bitrate_kbps,
+                    keyframe_interval_s,
+                    allow_sw,
+                )
+                .await
+                .map_err(|err| {
+                    ServerError::reason("failed to start GPU AVC stream", format!("{err:#}"))
+                })?;
+
+            let mut ready_rx = self.egfx_hub.subscribe_ready();
+            let _ = ready_rx.borrow_and_update();
+            let mut declined_rx = self.egfx_hub.subscribe_declined();
+            let _ = declined_rx.borrow_and_update();
+
+            StreamingMode::EgfxAvc420(EgfxSession {
+                gfx_handle,
+                ready_rx,
+                declined_rx,
+                surface_id: None,
+                gop_gate: GopBackpressureGate::new(DEFAULT_MAX_FRAMES_IN_FLIGHT),
+                expected_seq: None,
+                last_seen_seq: None,
+                cached_idr: None,
+            })
+        } else {
+            bridge
+                .start_rgba(vp.video_w, vp.video_h, fps.min(30))
+                .await
+                .map_err(|err| {
+                    ServerError::reason("failed to start fallback RGBA capture", format!("{err:#}"))
+                })?;
+            if let Some(black) =
+                make_black_canvas(self.desktop_size.width, self.desktop_size.height)
+            {
+                pending.push_back(DisplayUpdate::Bitmap(black));
+            }
+            StreamingMode::LegacyRgba
+        };
 
         {
             let mut st = self.shared.lock().unwrap();
@@ -428,32 +521,154 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             st.input_tx = Some(bridge.input_sender());
         }
 
-        let mut pending = VecDeque::with_capacity(2);
-        pending.push_back(DisplayUpdate::HidePointer);
-        if let Some(black) = make_black_canvas(self.desktop_size.width, self.desktop_size.height) {
-            pending.push_back(DisplayUpdate::Bitmap(black));
-        }
-
         Ok(Box::new(AndroidDisplayUpdates {
             shared: self.shared.clone(),
+            egfx_hub: self.egfx_hub.clone(),
             bridge,
             desktop_size: self.desktop_size,
             viewport: vp,
-            fps: self.fps,
-            max_long_edge: self.max_long_edge,
+            fps,
+            bitrate_kbps,
+            max_long_edge,
+            keyframe_interval_s,
+            allow_sw,
+            mode,
             pending,
         }))
     }
 }
 
+struct EgfxSession {
+    gfx_handle: GfxServerHandle,
+    ready_rx: watch::Receiver<u64>,
+    declined_rx: watch::Receiver<bool>,
+    surface_id: Option<u16>,
+    gop_gate: GopBackpressureGate,
+    expected_seq: Option<u64>,
+    last_seen_seq: Option<u64>,
+    cached_idr: Option<AvcFramePacket>,
+}
+
+enum StreamingMode {
+    EgfxAvc420(EgfxSession),
+    LegacyRgba,
+}
+
 struct AndroidDisplayUpdates {
     shared: Arc<Mutex<ActiveSessionState>>,
+    egfx_hub: EgfxSignalHub,
     bridge: SessionBridge,
     desktop_size: DesktopSize,
     viewport: ViewportLayout,
     fps: u32,
+    bitrate_kbps: u32,
     max_long_edge: u32,
+    keyframe_interval_s: u32,
+    allow_sw: bool,
+    mode: StreamingMode,
     pending: VecDeque<DisplayUpdate>,
+}
+
+impl AndroidDisplayUpdates {
+    fn try_activate_egfx_surface(&mut self) {
+        let StreamingMode::EgfxAvc420(egfx) = &mut self.mode else {
+            return;
+        };
+        let _ = egfx.ready_rx.borrow_and_update();
+        if let Some(sid) =
+            configure_egfx_viewport_surface(&egfx.gfx_handle, &self.egfx_hub, self.viewport)
+        {
+            egfx.surface_id = Some(sid);
+            egfx.gop_gate.on_reset_or_rotate();
+            egfx.expected_seq = None;
+
+            if let Some(idr) = egfx.cached_idr.clone()
+                && idr.width == self.viewport.video_w
+                && idr.height == self.viewport.video_h
+            {
+                dispatch_avc_packet_to_egfx(egfx, &self.egfx_hub, &self.bridge, &idr, false);
+                egfx.expected_seq = Some(idr.seq.wrapping_add(1));
+                if egfx.last_seen_seq != Some(idr.seq) {
+                    // One or more P-frames after `cached_idr` were already skipped before the
+                    // surface was ready (or this is a mid-session client decoder reset); gate
+                    // stale P-frames and request a fresh live keyframe immediately.
+                    egfx.gop_gate.on_sequence_gap();
+                    self.bridge.request_keyframe();
+                }
+            } else {
+                self.bridge.request_keyframe();
+            }
+        }
+    }
+}
+
+fn dispatch_avc_packet_to_egfx(
+    egfx: &mut EgfxSession,
+    hub: &EgfxSignalHub,
+    bridge: &SessionBridge,
+    pkt: &AvcFramePacket,
+    check_seq: bool,
+) {
+    let Some(surface_id) = egfx.surface_id else {
+        return;
+    };
+
+    if check_seq {
+        if let Some(exp) = egfx.expected_seq
+            && pkt.seq != exp
+        {
+            tracing::debug!(
+                expected = exp,
+                got = pkt.seq,
+                "AVC frame sequence discontinuity detected; gating GOP until fresh IDR"
+            );
+            egfx.gop_gate.on_sequence_gap();
+        }
+        egfx.expected_seq = Some(pkt.seq.wrapping_add(1));
+    }
+
+    let (in_flight, max_in_flight) = {
+        let gfx = egfx.gfx_handle.lock().unwrap();
+        (gfx.frames_in_flight(), gfx.max_frames_in_flight())
+    };
+    egfx.gop_gate.sync_in_flight(in_flight, max_in_flight);
+
+    match egfx
+        .gop_gate
+        .on_frame(pkt.is_complete_idr, pkt.is_complete_idr)
+    {
+        FrameDecision::Send => {
+            let ts_ms = ((pkt.pts_us / 1000) & 0xFFFF_FFFF) as u32;
+            match submit_egfx_avc420_au(
+                &egfx.gfx_handle,
+                hub,
+                surface_id,
+                pkt.width as u16,
+                pkt.height as u16,
+                &pkt.data,
+                ts_ms,
+            ) {
+                Ok(_frame_id) => {}
+                Err(FrameSubmissionError::Backpressured { .. }) => {
+                    egfx.gop_gate.on_sequence_gap();
+                    bridge.request_keyframe();
+                }
+                Err(
+                    FrameSubmissionError::NotReady | FrameSubmissionError::UnknownSurface { .. },
+                ) => {
+                    egfx.surface_id = None;
+                    egfx.gop_gate.on_reset_or_rotate();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "EGFX AVC420 frame submission rejected");
+                }
+            }
+        }
+        FrameDecision::DropAndRequestKeyframe => {
+            bridge.request_keyframe();
+        }
+        FrameDecision::DropWaitingForIdr => {}
+    }
 }
 
 #[async_trait::async_trait]
@@ -464,12 +679,65 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 return Ok(Some(up));
             }
 
-            let Some(ev) = self.bridge.next_event().await else {
-                return Ok(None);
+            if let StreamingMode::EgfxAvc420(egfx) = &self.mode
+                && egfx.surface_id.is_none()
+                && egfx.gfx_handle.lock().unwrap().is_ready()
+            {
+                self.try_activate_egfx_surface();
+            }
+
+            enum SelectOutcome {
+                EgfxReadyChanged,
+                EgfxDeclined,
+                Bridge(Option<SessionEvent>),
+            }
+
+            let outcome = match &mut self.mode {
+                StreamingMode::EgfxAvc420(egfx) => {
+                    tokio::select! {
+                        biased;
+                        res = egfx.ready_rx.changed() => {
+                            if res.is_ok() {
+                                SelectOutcome::EgfxReadyChanged
+                            } else {
+                                SelectOutcome::Bridge(self.bridge.next_event().await)
+                            }
+                        }
+                        res = egfx.declined_rx.changed() => {
+                            if res.is_ok() && *egfx.declined_rx.borrow_and_update() {
+                                SelectOutcome::EgfxDeclined
+                            } else {
+                                continue;
+                            }
+                        }
+                        ev = self.bridge.next_event() => SelectOutcome::Bridge(ev),
+                    }
+                }
+                StreamingMode::LegacyRgba => SelectOutcome::Bridge(self.bridge.next_event().await),
             };
 
-            match ev {
-                SessionEvent::DisplayChanged(new_disp) => {
+            match outcome {
+                SelectOutcome::EgfxReadyChanged => {
+                    self.try_activate_egfx_surface();
+                }
+                SelectOutcome::EgfxDeclined => {
+                    tracing::warn!(
+                        "client declined AVC420 EGFX; switching session to fallback RGBA mode"
+                    );
+                    self.mode = StreamingMode::LegacyRgba;
+                    self.bridge.request_rgba(
+                        self.viewport.video_w,
+                        self.viewport.video_h,
+                        self.fps.min(30),
+                    );
+                    if let Some(black) =
+                        make_black_canvas(self.desktop_size.width, self.desktop_size.height)
+                    {
+                        return Ok(Some(DisplayUpdate::Bitmap(black)));
+                    }
+                }
+                SelectOutcome::Bridge(None) => return Ok(None),
+                SelectOutcome::Bridge(Some(SessionEvent::DisplayChanged(new_disp))) => {
                     let vp = compute_safe_viewport(self.desktop_size, new_disp, self.max_long_edge);
                     self.viewport = vp;
                     {
@@ -477,7 +745,6 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         st.viewport = Some(vp);
                         st.display_info = Some(new_disp);
                     }
-                    self.bridge.request_rgba(vp.video_w, vp.video_h, self.fps);
                     tracing::info!(
                         rotation = new_disp.rotation,
                         logical_w = new_disp.logical_width,
@@ -488,13 +755,62 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         origin_y = vp.origin_y,
                         "seamless orientation update within existing RDP desktop canvas"
                     );
-                    if let Some(black) =
-                        make_black_canvas(self.desktop_size.width, self.desktop_size.height)
-                    {
-                        return Ok(Some(DisplayUpdate::Bitmap(black)));
+
+                    match &mut self.mode {
+                        StreamingMode::EgfxAvc420(egfx) => {
+                            egfx.cached_idr = None;
+                            egfx.expected_seq = None;
+                            egfx.last_seen_seq = None;
+                            egfx.gop_gate.on_reset_or_rotate();
+                            egfx.surface_id = configure_egfx_viewport_surface(
+                                &egfx.gfx_handle,
+                                &self.egfx_hub,
+                                vp,
+                            );
+                            self.bridge.request_avc(
+                                vp.video_w,
+                                vp.video_h,
+                                self.fps,
+                                self.bitrate_kbps,
+                                self.keyframe_interval_s,
+                                self.allow_sw,
+                            );
+                        }
+                        StreamingMode::LegacyRgba => {
+                            self.bridge
+                                .request_rgba(vp.video_w, vp.video_h, self.fps.min(30));
+                            if let Some(black) =
+                                make_black_canvas(self.desktop_size.width, self.desktop_size.height)
+                            {
+                                return Ok(Some(DisplayUpdate::Bitmap(black)));
+                            }
+                        }
                     }
                 }
-                SessionEvent::RgbaFrame(frame) => {
+                SelectOutcome::Bridge(Some(SessionEvent::AvcFrame(pkt))) => {
+                    if pkt.width != self.viewport.video_w || pkt.height != self.viewport.video_h {
+                        continue;
+                    }
+                    if let StreamingMode::EgfxAvc420(egfx) = &mut self.mode {
+                        egfx.last_seen_seq = Some(pkt.seq);
+                        if pkt.is_complete_idr {
+                            egfx.cached_idr = Some(pkt.clone());
+                        }
+                        if egfx.surface_id.is_some() {
+                            dispatch_avc_packet_to_egfx(
+                                egfx,
+                                &self.egfx_hub,
+                                &self.bridge,
+                                &pkt,
+                                true,
+                            );
+                        }
+                    }
+                }
+                SelectOutcome::Bridge(Some(SessionEvent::RgbaFrame(frame))) => {
+                    if !matches!(self.mode, StreamingMode::LegacyRgba) {
+                        continue;
+                    }
                     if frame.width != self.viewport.video_w || frame.height != self.viewport.video_h
                     {
                         continue;
@@ -597,7 +913,6 @@ impl RdpServerInputHandler for AndroidRdpInput {
                     return;
                 }
                 st.update_modifier(code, extended, false);
-                // Only emit KEY_UP if this key was forwarded (not consumed by a navigation/rotation shortcut).
                 if !st.pressed_keys.on_key_up(ScancodeKey { code, extended }) {
                     return;
                 }
@@ -837,20 +1152,22 @@ fn compute_safe_viewport(
     disp: DisplayInfoSnapshot,
     max_long_edge: u32,
 ) -> ViewportLayout {
+    let align_w = disp.align_w.max(16);
+    let align_h = disp.align_h.max(16);
     compute_viewport(
         desktop.width as u32,
         desktop.height as u32,
-        disp.logical_width.max(16),
-        disp.logical_height.max(16),
+        disp.logical_width.max(align_w),
+        disp.logical_height.max(align_h),
         max_long_edge.max(256),
-        16,
-        16,
+        align_w,
+        align_h,
     )
     .unwrap_or(ViewportLayout {
         desktop_w: desktop.width as u32,
         desktop_h: desktop.height as u32,
-        video_w: ((desktop.width as u32) / 16).max(1) * 16,
-        video_h: ((desktop.height as u32) / 16).max(1) * 16,
+        video_w: ((desktop.width as u32) / align_w).max(1) * align_w,
+        video_h: ((desktop.height as u32) / align_h).max(1) * align_h,
         origin_x: 0,
         origin_y: 0,
     })

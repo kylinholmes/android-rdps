@@ -8,6 +8,6 @@ pub use ipc::{
     IPC_VERSION, MsgType, inspect_annex_b,
 };
 pub use session_bridge::{
-    ControlCommand, DisplayInfoSnapshot, InputCommand, InputCommandSender, RgbaFramePacket,
-    SessionBridge, SessionEvent, SessionSourceConfig,
+    AvcFramePacket, ControlCommand, DisplayInfoSnapshot, InputCommand, InputCommandSender,
+    RgbaFramePacket, SessionBridge, SessionEvent, SessionSourceConfig,
 };

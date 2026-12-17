@@ -86,6 +86,22 @@ impl GopBackpressureGate {
         self.in_flight = self.in_flight.saturating_sub(acked_count);
     }
 
+    /// Synchronizes `in_flight` directly with `GraphicsPipelineServer::frames_in_flight()`
+    /// (which natively accounts for `SUSPEND_FRAME_ACKNOWLEDGEMENT` and batch ACKs).
+    pub fn sync_in_flight(&mut self, actual_in_flight: u32, max_in_flight: u32) {
+        self.in_flight = actual_in_flight;
+        if max_in_flight > 0 {
+            self.max_in_flight = max_in_flight;
+        }
+    }
+
+    /// Marks a dropped frame / sequence gap between encoder and transport so subsequent
+    /// P-frames in the broken GOP are dropped until a fresh `SPS+PPS+IDR` arrives.
+    pub fn on_sequence_gap(&mut self) {
+        self.state = GopGateState::WaitingForIdr;
+        self.dropped_frames += 1;
+    }
+
     pub fn on_reset_or_rotate(&mut self) {
         self.state = GopGateState::WaitingForIdr;
         self.in_flight = 0;

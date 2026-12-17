@@ -3,8 +3,10 @@ package com.androidrdps.helper;
 import android.graphics.PixelFormat;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaCodec;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -27,6 +29,8 @@ public final class SessionWorker {
     private static final short MSG_EVENT_JSON = 2;
     private static final short MSG_VIDEO_AU = 3;
     private static final short MSG_INPUT_CMD = 4;
+
+    private static final int FLAG_KEYFRAME = 1 << 0;
     private static final int FLAG_RAW_RGBA = 1 << 4;
 
     private final Object writeLock = new Object();
@@ -37,6 +41,7 @@ public final class SessionWorker {
     private InputBridge inputBridge;
     private DisplayCapture.DisplaySnapshot currentDisplay;
     private Thread captureThread;
+    private volatile AvcEncoder.StreamingSession activeAvcSession;
     private long mouseDownTime = 0L;
 
     public void run(String socketPath) throws Exception {
@@ -96,6 +101,7 @@ public final class SessionWorker {
     }
 
     private void sendDisplayInfoEvent(DisplayCapture.DisplaySnapshot snap) throws Exception {
+        int[] align = AvcEncoder.queryPreferredAlignment(isEmulatorBuild());
         String json = new JsonWriter()
                 .beginObject()
                 .key("event").value("display_info")
@@ -103,6 +109,9 @@ public final class SessionWorker {
                 .key("logical_height").value(snap.logicalHeight)
                 .key("density_dpi").value(snap.densityDpi)
                 .key("rotation").value(snap.rotation)
+                .key("align_w").value(align[0])
+                .key("align_h").value(align[1])
+                .key("has_hw_avc").value(align[2] == 1)
                 .endObject()
                 .toString();
         writeFrame(MSG_EVENT_JSON, 0L, 0, json.getBytes(StandardCharsets.UTF_8));
@@ -110,7 +119,20 @@ public final class SessionWorker {
 
     private void handleControl(String json) {
         String cmd = extractJsonString(json, "cmd");
-        if ("start_rgba".equals(cmd)) {
+        if ("start_avc".equals(cmd)) {
+            int w = extractJsonInt(json, "width", 576);
+            int h = extractJsonInt(json, "height", 1280);
+            int fps = extractJsonInt(json, "fps", 30);
+            int bitrateKbps = extractJsonInt(json, "bitrate_kbps", 8000);
+            int keyframeIntervalS = extractJsonInt(json, "keyframe_interval_s", 2);
+            boolean allowSw = extractJsonBool(json, "allow_sw") || isEmulatorBuild();
+            startAvcCapture(w, h, fps, bitrateKbps * 1000, keyframeIntervalS, allowSw);
+        } else if ("request_keyframe".equals(cmd)) {
+            AvcEncoder.StreamingSession s = activeAvcSession;
+            if (s != null) {
+                s.requestSyncFrame();
+            }
+        } else if ("start_rgba".equals(cmd)) {
             int w = extractJsonInt(json, "width", 576);
             int h = extractJsonInt(json, "height", 1280);
             int fps = extractJsonInt(json, "fps", 10);
@@ -118,6 +140,90 @@ public final class SessionWorker {
         } else if ("stop".equals(cmd)) {
             stopCapture();
         }
+    }
+
+    /**
+     * Zero-copy GPU -> Surface (DMA-BUF) -> Hardware MediaCodec H.264 streaming loop.
+     * No pixel buffer ever enters CPU/Java memory; only compressed Annex-B NAL units are drained.
+     */
+    private void startAvcCapture(
+            final int width,
+            final int height,
+            final int fps,
+            final int bitrateBps,
+            final int keyframeIntervalS,
+            final boolean allowSoftware) {
+        stopCapture();
+        captureRunning.set(true);
+        final DisplayCapture.DisplaySnapshot snap = currentDisplay;
+        captureThread = new Thread(() -> {
+            AvcEncoder.StreamingSession session = null;
+            try {
+                session = AvcEncoder.openStreamingSession(
+                        snap, width, height, fps, bitrateBps, keyframeIntervalS, allowSoftware);
+                activeAvcSession = session;
+
+                String readyJson = new JsonWriter()
+                        .beginObject()
+                        .key("event").value("encoder_ready")
+                        .key("encoder").value(session.encoderName)
+                        .key("hardware").value(session.hardware)
+                        .key("tier").value(session.fallbackTier)
+                        .key("capture_backend").value(session.captureBackend)
+                        .key("width").value(width)
+                        .key("height").value(height)
+                        .endObject()
+                        .toString();
+                writeFrame(MSG_EVENT_JSON, 0L, 0, readyJson.getBytes(StandardCharsets.UTF_8));
+
+                session.requestSyncFrame();
+
+                byte[] cachedCsd = null;
+                MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+
+                while (running.get() && captureRunning.get()) {
+                    int idx = session.codec.dequeueOutputBuffer(bi, 50_000L);
+                    if (idx >= 0) {
+                        ByteBuffer buf = session.codec.getOutputBuffer(idx);
+                        byte[] chunk = new byte[bi.size];
+                        if (buf != null && bi.size > 0) {
+                            buf.position(bi.offset);
+                            buf.limit(bi.offset + bi.size);
+                            buf.get(chunk);
+                        }
+                        session.codec.releaseOutputBuffer(idx, false);
+
+                        if ((bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            cachedCsd = chunk;
+                            continue;
+                        }
+
+                        if (bi.size > 0) {
+                            boolean isKey = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                    || AvcEncoder.containsNalType(chunk, 5);
+                            byte[] outAu = isKey
+                                    ? AvcEncoder.ensureSpsPpsPrepended(chunk, cachedCsd, session.codec.getOutputFormat())
+                                    : chunk;
+                            long ptsUs = bi.presentationTimeUs > 0
+                                    ? bi.presentationTimeUs
+                                    : SystemClock.uptimeMillis() * 1000L;
+                            writeFrame(MSG_VIDEO_AU, ptsUs, isKey ? FLAG_KEYFRAME : 0, outAu);
+                        }
+                    } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        cachedCsd = AvcEncoder.extractCsdFromFormat(session.codec.getOutputFormat());
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("rdps-helper avc capture error: " + DisplayCapture.unwrapMessage(t));
+            } finally {
+                activeAvcSession = null;
+                if (session != null) {
+                    session.close();
+                }
+            }
+        }, "rdps-avc-stream");
+        captureThread.setDaemon(true);
+        captureThread.start();
     }
 
     private void startRgbaCapture(final int width, final int height, final int fps) {
@@ -129,7 +235,7 @@ public final class SessionWorker {
             DisplayCapture.CaptureHandle handle = null;
             try {
                 reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
-                handle = DisplayCapture.openBestCapture("rdpsd-m1-rgba", snap, width, height, reader.getSurface());
+                handle = DisplayCapture.openBestCapture("rdpsd-fallback-rgba", snap, width, height, reader.getSurface());
                 long intervalMs = Math.max(33L, 1000L / fps);
                 byte[] tight = new byte[width * height * 4];
 
@@ -176,7 +282,7 @@ public final class SessionWorker {
                     reader.close();
                 }
             }
-        }, "rdps-rgba-capture");
+        }, "rdps-rgba-fallback");
         captureThread.setDaemon(true);
         captureThread.start();
     }
@@ -187,10 +293,22 @@ public final class SessionWorker {
         captureThread = null;
         if (t != null) {
             try {
-                t.join(1000);
+                t.join(1200);
             } catch (InterruptedException ignored) {
             }
         }
+    }
+
+    private static boolean isEmulatorBuild() {
+        String model = Build.MODEL != null ? Build.MODEL : "";
+        String fp = Build.FINGERPRINT != null ? Build.FINGERPRINT : "";
+        String hw = Build.HARDWARE != null ? Build.HARDWARE : "";
+        return model.contains("sdk_")
+                || model.contains("Emulator")
+                || model.contains("Android SDK")
+                || fp.startsWith("generic")
+                || hw.contains("ranchu")
+                || hw.contains("goldfish");
     }
 
     private void handleInput(String json) {
@@ -337,8 +455,7 @@ public final class SessionWorker {
             Thread.sleep(350);
             currentDisplay = DisplayCapture.queryDefaultDisplay();
             sendDisplayInfoEvent(currentDisplay);
-        } catch (Throwable t) {
-            System.err.println("rdps-helper input error: " + DisplayCapture.unwrapMessage(t));
+        } catch (Throwable ignored) {
         }
     }
 
@@ -364,7 +481,7 @@ public final class SessionWorker {
         while (readTotal < len) {
             int n = in.read(buf, off + readTotal, len - readTotal);
             if (n < 0) {
-                throw new EOFException("unexpected EOF on helper IPC socket");
+                throw new EOFException("unexpected EOF on helper IPC stream");
             }
             readTotal += n;
         }

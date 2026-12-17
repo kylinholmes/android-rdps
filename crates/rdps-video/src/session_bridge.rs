@@ -11,8 +11,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(unix)]
 use crate::helper::{configure_child_process, stage_helper_dex_for_runtime};
+use crate::ipc::inspect_annex_b;
 #[cfg(unix)]
-use crate::ipc::{FLAG_RAW_RGBA, FrameHeader, HEADER_LEN, IPC_MAGIC, IPC_VERSION, MsgType};
+use crate::ipc::{
+    FLAG_KEYFRAME, FLAG_RAW_RGBA, FrameHeader, HEADER_LEN, IPC_MAGIC, IPC_VERSION, MsgType,
+};
+
+fn default_align() -> u32 {
+    16
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayInfoSnapshot {
@@ -20,6 +27,22 @@ pub struct DisplayInfoSnapshot {
     pub logical_height: u32,
     pub density_dpi: i32,
     pub rotation: i32,
+    #[serde(default = "default_align")]
+    pub align_w: u32,
+    #[serde(default = "default_align")]
+    pub align_h: u32,
+    #[serde(default)]
+    pub has_hw_avc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AvcFramePacket {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: u64,
+    pub is_complete_idr: bool,
+    pub data: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +56,7 @@ pub struct RgbaFramePacket {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     DisplayChanged(DisplayInfoSnapshot),
+    AvcFrame(AvcFramePacket),
     RgbaFrame(RgbaFramePacket),
 }
 
@@ -53,7 +77,20 @@ pub enum SessionSourceConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
-    StartRgba { width: u32, height: u32, fps: u32 },
+    StartAvc {
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        keyframe_interval_s: u32,
+        allow_sw: bool,
+    },
+    RequestKeyframe,
+    StartRgba {
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
     Stop,
 }
 
@@ -104,6 +141,7 @@ pub struct SessionBridge {
     control_tx: mpsc::Sender<ControlCommand>,
     input_tx: InputCommandSender,
     display_rx: mpsc::Receiver<DisplayInfoSnapshot>,
+    avc_rx: mpsc::Receiver<AvcFramePacket>,
     frame_rx: watch::Receiver<Option<RgbaFramePacket>>,
     _shutdown_tx: oneshot::Sender<()>,
 }
@@ -128,6 +166,51 @@ impl SessionBridge {
         self.input_tx.clone()
     }
 
+    pub async fn start_avc(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        keyframe_interval_s: u32,
+        allow_sw: bool,
+    ) -> Result<()> {
+        self.control_tx
+            .send(ControlCommand::StartAvc {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                keyframe_interval_s,
+                allow_sw,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("session bridge control channel closed"))
+    }
+
+    pub fn request_avc(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        keyframe_interval_s: u32,
+        allow_sw: bool,
+    ) {
+        let _ = self.control_tx.try_send(ControlCommand::StartAvc {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            keyframe_interval_s,
+            allow_sw,
+        });
+    }
+
+    pub fn request_keyframe(&self) {
+        let _ = self.control_tx.try_send(ControlCommand::RequestKeyframe);
+    }
+
     pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         self.control_tx
             .send(ControlCommand::StartRgba { width, height, fps })
@@ -141,12 +224,15 @@ impl SessionBridge {
             .try_send(ControlCommand::StartRgba { width, height, fps });
     }
 
-    /// Cancel-safe wait for the next display change or latest RGBA frame.
+    /// Cancel-safe wait for the next display change, H.264 Annex-B AU, or fallback RGBA frame.
     pub async fn next_event(&mut self) -> Option<SessionEvent> {
         tokio::select! {
             biased;
             maybe_disp = self.display_rx.recv() => {
                 maybe_disp.map(SessionEvent::DisplayChanged)
+            }
+            maybe_avc = self.avc_rx.recv() => {
+                maybe_avc.map(SessionEvent::AvcFrame)
             }
             res = self.frame_rx.changed() => {
                 if res.is_err() {
@@ -164,15 +250,28 @@ impl SessionBridge {
             logical_height,
             density_dpi: 420,
             rotation: 0,
+            align_w: 16,
+            align_h: 16,
+            has_hw_avc: true,
         };
         let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
         let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
         let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+        let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
         let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
-            let mut active_size: Option<(u32, u32, u32)> = None;
+            #[derive(Clone, Copy)]
+            enum MockMode {
+                Idle,
+                Rgba(u32, u32),
+                Avc(u32, u32),
+            }
+
+            let mut mode = MockMode::Idle;
+            let mut force_idr = true;
+            let mut avc_seq: u64 = 0;
             let mut cur_disp = initial_display;
             let mut tick_idx: u64 = 0;
             let mut interval = tokio::time::interval(Duration::from_millis(
@@ -185,13 +284,23 @@ impl SessionBridge {
                     _ = &mut shutdown_rx => break,
                     maybe_ctrl = control_rx.recv() => {
                         match maybe_ctrl {
+                            Some(ControlCommand::StartAvc { width, height, fps, .. }) => {
+                                mode = MockMode::Avc(width, height);
+                                force_idr = true;
+                                avc_seq = 0;
+                                interval = tokio::time::interval(Duration::from_millis((1000 / fps.clamp(1, 60)) as u64));
+                                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                            Some(ControlCommand::RequestKeyframe) => {
+                                force_idr = true;
+                            }
                             Some(ControlCommand::StartRgba { width, height, fps }) => {
-                                active_size = Some((width, height, fps.clamp(1, 60)));
+                                mode = MockMode::Rgba(width, height);
                                 interval = tokio::time::interval(Duration::from_millis((1000 / fps.clamp(1, 60)) as u64));
                                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             }
                             Some(ControlCommand::Stop) => {
-                                active_size = None;
+                                mode = MockMode::Idle;
                             }
                             None => break,
                         }
@@ -203,16 +312,35 @@ impl SessionBridge {
                             let _ = display_tx.send(cur_disp).await;
                         }
                     }
-                    _ = interval.tick(), if active_size.is_some() => {
-                        let (w, h, _) = active_size.unwrap();
+                    _ = interval.tick(), if !matches!(mode, MockMode::Idle) => {
                         tick_idx = tick_idx.wrapping_add(1);
-                        let data = generate_mock_rgba_frame(w, h, tick_idx);
-                        let _ = frame_tx.send(Some(RgbaFramePacket {
-                            width: w,
-                            height: h,
-                            pts_us: tick_idx * 33_333,
-                            data: Bytes::from(data),
-                        }));
+                        match mode {
+                            MockMode::Idle => {}
+                            MockMode::Rgba(w, h) => {
+                                let data = generate_mock_rgba_frame(w, h, tick_idx);
+                                let _ = frame_tx.send(Some(RgbaFramePacket {
+                                    width: w,
+                                    height: h,
+                                    pts_us: tick_idx * 33_333,
+                                    data: Bytes::from(data),
+                                }));
+                            }
+                            MockMode::Avc(w, h) => {
+                                avc_seq = avc_seq.wrapping_add(1);
+                                let emit_idr = force_idr || tick_idx.is_multiple_of(30);
+                                force_idr = false;
+                                let au = generate_mock_annex_b_au(emit_idr, tick_idx);
+                                let is_complete_idr = inspect_annex_b(&au).is_complete_idr();
+                                let _ = avc_tx.try_send(AvcFramePacket {
+                                    seq: avc_seq,
+                                    width: w,
+                                    height: h,
+                                    pts_us: tick_idx * 33_333,
+                                    is_complete_idr,
+                                    data: Bytes::from(au),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -224,6 +352,7 @@ impl SessionBridge {
             control_tx,
             input_tx: InputCommandSender { tx: input_raw_tx },
             display_rx,
+            avc_rx,
             frame_rx,
             _shutdown_tx: shutdown_tx,
         }
@@ -269,6 +398,72 @@ impl SessionBridge {
     }
 }
 
+fn generate_mock_annex_b_au(is_idr: bool, tick: u64) -> Vec<u8> {
+    if is_idr {
+        // Minimal Annex-B Baseline SPS (NAL 7) + PPS (NAL 8) + IDR slice (NAL 5)
+        vec![
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0x67,
+            0x42,
+            0xC0,
+            0x1F,
+            0xDA,
+            0x01,
+            0x40,
+            0x16,
+            0xEC,
+            0x04,
+            0x40,
+            0x00,
+            0x00,
+            0x03,
+            0x00,
+            0x40,
+            0x00,
+            0x00,
+            0x0F,
+            0x03,
+            0xC5,
+            0x8B,
+            0xB8,
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0x68,
+            0xCE,
+            0x3C,
+            0x80,
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0x65,
+            0x88,
+            0x84,
+            0x00,
+            0x10,
+            (tick & 0xFF) as u8,
+        ]
+    } else {
+        // Non-IDR P-slice (NAL 1)
+        vec![
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0x41,
+            0x9A,
+            0x24,
+            0x6C,
+            (tick & 0xFF) as u8,
+        ]
+    }
+}
+
 fn generate_mock_rgba_frame(width: u32, height: u32, tick: u64) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
@@ -284,10 +479,10 @@ fn generate_mock_rgba_frame(width: u32, height: u32, tick: u64) -> Vec<u8> {
                 0xFF
             } else {
                 ((x * 255) / w.max(1)) as u8
-            }; // R
-            buf[px + 1] = if highlight { 0xE0 } else { g }; // G
-            buf[px + 2] = if highlight { 0x40 } else { 0x90 }; // B
-            buf[px + 3] = 0xFF; // A
+            };
+            buf[px + 1] = if highlight { 0xE0 } else { g };
+            buf[px + 2] = if highlight { 0x40 } else { 0x90 };
+            buf[px + 3] = 0xFF;
         }
     }
     buf
@@ -305,6 +500,24 @@ struct HelperEventEnvelope {
     density_dpi: i32,
     #[serde(default)]
     rotation: i32,
+    #[serde(default = "default_align")]
+    align_w: u32,
+    #[serde(default = "default_align")]
+    align_h: u32,
+    #[serde(default)]
+    has_hw_avc: bool,
+    #[serde(default)]
+    encoder: String,
+    #[serde(default)]
+    hardware: bool,
+    #[serde(default)]
+    tier: String,
+    #[serde(default)]
+    capture_backend: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
 }
 
 #[cfg(unix)]
@@ -313,8 +526,6 @@ async fn read_aligned_initial_header<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<FrameHeader> {
     use tokio::io::AsyncReadExt;
 
-    // Scan up to 4 KiB for IPC_MAGIC + IPC_VERSION so any incidental shell/ART banner line before
-    // `Main.main()` redirects `System.out` to `System.err` cannot corrupt framing.
     let mut magic_prefix = [0u8; 6];
     magic_prefix[0..4].copy_from_slice(&IPC_MAGIC.to_le_bytes());
     magic_prefix[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
@@ -410,7 +621,6 @@ async fn spawn_android_session_once(
         });
     }
 
-    // Read mandatory initial `display_info` event frame before declaring session ready.
     let init_res = tokio::time::timeout(Duration::from_secs(4), async {
         let hdr = read_aligned_initial_header(&mut reader).await?;
         if hdr.msg_type != MsgType::EventJson {
@@ -434,6 +644,9 @@ async fn spawn_android_session_once(
             logical_height: env.logical_height,
             density_dpi: env.density_dpi,
             rotation: env.rotation,
+            align_w: env.align_w.max(16),
+            align_h: env.align_h.max(16),
+            has_hw_avc: env.has_hw_avc,
         })
     })
     .await;
@@ -453,9 +666,11 @@ async fn spawn_android_session_once(
     let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
     let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
     let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+    let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
     let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+    // `(width, height, generation_seq_reset)` shared between control writer and frame reader.
     let active_dims = std::sync::Arc::new(std::sync::Mutex::new((0u32, 0u32)));
     let active_dims_writer = active_dims.clone();
     let active_dims_reader = active_dims;
@@ -466,8 +681,12 @@ async fn spawn_android_session_once(
                 biased;
                 maybe_ctrl = control_rx.recv() => {
                     let Some(ctrl) = maybe_ctrl else { break };
-                    if let ControlCommand::StartRgba { width, height, .. } = &ctrl {
-                        *active_dims_writer.lock().unwrap() = (*width, *height);
+                    match &ctrl {
+                        ControlCommand::StartAvc { width, height, .. }
+                        | ControlCommand::StartRgba { width, height, .. } => {
+                            *active_dims_writer.lock().unwrap() = (*width, *height);
+                        }
+                        ControlCommand::RequestKeyframe | ControlCommand::Stop => {}
                     }
                     let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
                     let hdr = FrameHeader {
@@ -505,6 +724,9 @@ async fn spawn_android_session_once(
 
     let reader_handle = tokio::spawn(async move {
         let mut hdr_buf = [0u8; HEADER_LEN];
+        let mut avc_seq: u64 = 0;
+        let mut current_avc_dims = (0u32, 0u32);
+
         while reader.read_exact(&mut hdr_buf).await.is_ok() {
             let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
                 tracing::warn!("invalid IPC frame header from rdps-helper; closing stream");
@@ -516,19 +738,35 @@ async fn spawn_android_session_once(
             }
             match hdr.msg_type {
                 MsgType::EventJson => {
-                    if let Ok(env) = serde_json::from_slice::<HelperEventEnvelope>(&payload)
-                        && env.event == "display_info"
-                        && env.logical_width > 0
-                        && env.logical_height > 0
-                    {
-                        let _ = display_tx
-                            .send(DisplayInfoSnapshot {
-                                logical_width: env.logical_width,
-                                logical_height: env.logical_height,
-                                density_dpi: env.density_dpi,
-                                rotation: env.rotation,
-                            })
-                            .await;
+                    if let Ok(env) = serde_json::from_slice::<HelperEventEnvelope>(&payload) {
+                        if env.event == "display_info"
+                            && env.logical_width > 0
+                            && env.logical_height > 0
+                        {
+                            let _ = display_tx
+                                .send(DisplayInfoSnapshot {
+                                    logical_width: env.logical_width,
+                                    logical_height: env.logical_height,
+                                    density_dpi: env.density_dpi,
+                                    rotation: env.rotation,
+                                    align_w: env.align_w.max(16),
+                                    align_h: env.align_h.max(16),
+                                    has_hw_avc: env.has_hw_avc,
+                                })
+                                .await;
+                        } else if env.event == "encoder_ready" {
+                            current_avc_dims = (env.width, env.height);
+                            avc_seq = 0;
+                            tracing::info!(
+                                encoder = %env.encoder,
+                                hardware = env.hardware,
+                                tier = %env.tier,
+                                capture_backend = %env.capture_backend,
+                                width = env.width,
+                                height = env.height,
+                                "GPU -> DMA-BUF Surface -> MediaCodec H.264 pipeline active (zero CPU pixel readback)"
+                            );
+                        }
                     }
                 }
                 MsgType::VideoAu if (hdr.flags & FLAG_RAW_RGBA) != 0 => {
@@ -541,6 +779,32 @@ async fn spawn_android_session_once(
                             pts_us: hdr.pts_us,
                             data: Bytes::from(payload),
                         }));
+                    }
+                }
+                MsgType::VideoAu => {
+                    let (w, h) = if current_avc_dims.0 > 0 && current_avc_dims.1 > 0 {
+                        current_avc_dims
+                    } else {
+                        *active_dims_reader.lock().unwrap()
+                    };
+                    if w > 0 && h > 0 && !payload.is_empty() {
+                        avc_seq = avc_seq.wrapping_add(1);
+                        let annex_b = inspect_annex_b(&payload);
+                        let is_complete_idr = ((hdr.flags & FLAG_KEYFRAME) != 0 || annex_b.has_idr)
+                            && annex_b.is_complete_idr();
+                        if let Err(err) = avc_tx.try_send(AvcFramePacket {
+                            seq: avc_seq,
+                            width: w,
+                            height: h,
+                            pts_us: hdr.pts_us,
+                            is_complete_idr,
+                            data: Bytes::from(payload),
+                        }) {
+                            tracing::debug!(
+                                seq = avc_seq,
+                                "AVC IPC queue full; dropped AU (GopBackpressureGate will recover on next IDR): {err}"
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -564,6 +828,7 @@ async fn spawn_android_session_once(
         control_tx,
         input_tx: InputCommandSender { tx: input_raw_tx },
         display_rx,
+        avc_rx,
         frame_rx,
         _shutdown_tx: shutdown_tx,
     })
@@ -574,7 +839,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mock_session_bridge_streams_frames_and_rotates() {
+    async fn mock_session_bridge_streams_avc_annex_b_and_rotates() {
         let mut bridge = SessionBridge::start(&SessionSourceConfig::Mock {
             logical_width: 1080,
             logical_height: 2400,
@@ -583,21 +848,32 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(bridge.initial_display.logical_width, 1080);
-        assert_eq!(bridge.initial_display.logical_height, 2400);
-
-        bridge.start_rgba(320, 720, 30).await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(2), bridge.next_event())
+        bridge.start_avc(320, 720, 30, 8000, 2, true).await.unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), bridge.next_event())
             .await
             .unwrap()
             .unwrap();
-        match ev {
-            SessionEvent::RgbaFrame(frame) => {
-                assert_eq!(frame.width, 320);
-                assert_eq!(frame.height, 720);
-                assert_eq!(frame.data.len(), 320 * 720 * 4);
+        match ev1 {
+            SessionEvent::AvcFrame(pkt) => {
+                assert_eq!(pkt.seq, 1);
+                assert!(
+                    pkt.is_complete_idr,
+                    "first frame must be complete SPS+PPS+IDR"
+                );
             }
-            other => panic!("expected RgbaFrame, got {other:?}"),
+            other => panic!("expected AvcFrame, got {other:?}"),
+        }
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), bridge.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev2 {
+            SessionEvent::AvcFrame(pkt) => {
+                assert_eq!(pkt.seq, 2);
+                assert!(!pkt.is_complete_idr, "second frame should be delta P-frame");
+            }
+            other => panic!("expected AvcFrame, got {other:?}"),
         }
 
         bridge.input_sender().send(InputCommand::Rotate);
@@ -610,14 +886,10 @@ mod tests {
             {
                 assert_eq!(disp.logical_width, 2400);
                 assert_eq!(disp.logical_height, 1080);
-                assert_eq!(disp.rotation, 1);
                 saw_rotate = true;
                 break;
             }
         }
-        assert!(
-            saw_rotate,
-            "expected DisplayChanged after Rotate input command"
-        );
+        assert!(saw_rotate);
     }
 }

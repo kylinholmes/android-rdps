@@ -103,11 +103,13 @@ android-rdps/
    - 子进程 `pre_exec` 设置 `prctl(PR_SET_PDEATHSIG, SIGKILL)`，并在启动前清理残留 PID 文件，确保 `rdpsd` 被 `SIGKILL` 后无孤儿 `helper`。
    - Java `main()` 入口第一时间执行 Hidden API 豁免（反射 `VMRuntime.setHiddenApiExemptions(new String[]{"L"})` 或传入 ART 启动参数），保障 Android 11–16 反射访问系统类。
 
-2. **双路径自适应显示捕获（`DisplayCapture`）**：
-   - 动态查询 display 0 当前逻辑尺寸 `(logicalW, logicalH)`、密度 `dpi` 与旋转角 `rotation (0..3)`，绝不硬编码设备分辨率。
-   - **Path A（Android 14–16+ 优先）**：通过 `DisplayManagerGlobal` / `DisplayManager.createVirtualDisplay`（按 API 级别动态探测方法签名，带 `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` 或对应镜像标志）将 display 0 镜像输出到编码器 `Surface`。
-   - **Path B（Android 11–13 及回退）**：反射 `SurfaceControl.createDisplay(name, secure=false)`，配合 `setDisplaySurface`、`setDisplayLayerStack(token, 0)`、`setDisplayProjection(token, 0, display0Rect, targetVideoRect)` 镜像到编码器 `Surface`。
-   - 启动时或 `--probe` 时按顺序探测并缓存本机可用路径；捕获尺寸由 Rust 侧根据画布与对齐规则下发。
+2. **双路径自适应 GPU 直写显示管线（`DisplayCapture`，支持 Mode 1 镜像与 Mode 2 虚拟桌面演进）**：
+   - **全程零 CPU 像素回读**：无论何种模式，`rdps-helper` 仅向 `MediaCodec.createInputSurface()` 申请硬件 `GraphicBuffer / DMA-BUF` 消费者 `Surface` 并交给 `SurfaceFlinger`；GPU 合成器直接将帧写入编码器输入队列，CPU/Java 层不触碰任何 RGBA 像素。
+   - **Mode 1（M2 已落地默认，`mirror` 主屏 GPU 直写镜像）**：动态查询 display 0 当前逻辑尺寸 `(logicalW, logicalH)`、密度 `dpi` 与旋转角 `rotation (0..3)`，绝不硬编码设备分辨率：
+     - **Path A（Android 14–16+ 优先）**：通过 `DisplayManagerGlobal` / `DisplayManager.createVirtualDisplay`（按 API 级别动态探测方法签名，带 `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` 标志）将 display 0 在 GPU 侧直接合成至编码器 `Surface`。
+     - **Path B（Android 11–13 及回退）**：反射 `SurfaceControl.createDisplay(name, secure=false)`，配合 `setDisplaySurface`、`setDisplayLayerStack(token, 0)`、`setDisplayProjection(token, 0, display0Rect, targetVideoRect)` 直写至编码器 `Surface`。
+   - **Mode 2（M4 规划演进，`desktop` 独立 PC 分辨率虚拟桌面）**：复用同一条 `MediaCodec.createInputSurface() -> RDPGFX V10.7 AVC420` 硬件 H.264 管线与 `InputEvent.setDisplayId(virtualDisplayId)` 定向输入通道，改为创建 `OWN_CONTENT_ONLY | PUBLIC | TRUSTED | SUPPORTS_TOUCH` 的 PC 原生横屏分辨率（如 `1920x1080`）独立 `VirtualDisplay`，直接承载 Android Desktop Mode / Secondary Home Launcher，消除手机竖屏长宽比黑边。
+   - 启动时或 `--probe` 时按顺序探测并缓存本机可用路径；捕获尺寸由 Rust 侧根据画布与 16 像素对齐规则下发。
 
 3. **跨 SoC MediaCodec 硬件编码（渐进降级）**：
    - 遍历 `MediaCodecList(REGULAR_CODECS)`，筛选 `video/avc` 编码器并排除软件实现（`c2.android.*`、`OMX.google.*`、`isSoftwareOnly()`）。
@@ -332,11 +334,11 @@ sequenceDiagram
 
 ## 8. 里程碑
 
-- **M0 多 ROM 探测与真机可行性**：产出最小 `rdps-helper` 原型 + `rdpsd --probe`，在真机（一加 8 Pro）与多版本 Android 模拟器（API 30/33/35+）上验证：`shell` 降权、双路径捕获、MediaCodec 渐进降级硬编、`InputManager` 绝对鼠标注入与 `uinput` 回退、旋转监听与 `setDisplayPowerMode`。
-- **M1 协议地基（基于 `ironrdp-*` + `sspi`）**：完成 TLS + NLA/CredSSP 认证、MCS/GCC/Finalization、FastPath 输入与静态测试帧输出；`xfreerdp` 与 Windows `mstsc` 均可原生弹凭据框连通并验证输入生效。
-- **M2 高性能视频（M2 go/no-go 门槛）**：打通 `drdynvc` + `ironrdp-egfx`（ZGFX 分段 + AVC420）+ `MediaCodec` 零拷贝直通 + 居中映射 + GOP 安全背压 + 静止画面首帧；完成 Windows 10/11 `mstsc` AVC420 实测验收。
-- **M3 交互完善、Kotlin 伴生设置 App 与模块服务化**：完成无感旋转（含防粘键与退出恢复）、双光标消除、导航键与 Unicode 输入、`uinput` 回退、单客户端抢占、**Kotlin + Jetpack Compose 伴生配置 App（`rdps-manager.apk`）**、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`）与 `.rdp`/`.cer` 导出；完成 AC-1 ~ AC-7 全部验收。
-- **M4 演进（可选 P2）**：动态窗口自适应（`MS-RDPEDISP`）、自适应码率、多指触摸（`MS-RDPEI`）、音频/剪贴板/多客户端。
+- **M0 多 ROM 探测与真机可行性（已完成）**：产出最小 `rdps-helper` 原型 + `rdpsd --probe`，在多版本 Android 模拟器（API 33 / API 36，SELinux Enforcing）上验证：`shell` 降权、双路径捕获（`SurfaceControl` & `DisplayManager`）、MediaCodec 渐进降级编码、`InputManager` 绝对鼠标注入与 `uinput` 回退。
+- **M1 协议地基（基于 `ironrdp-*` + `sspi`，已完成）**：完成 TLS 1.2+（RSA 2048 自签 + 双指纹）+ NLA/CredSSP（NTLMv2 + 域前缀剥离）、MCS/GCC/Finalization、FastPath 输入、守护进程生命周期（`--daemon`/`--boot-start`/`--reload`/`--stop`/`--status`）与自定义“三大金刚”导航快捷键绑定。
+- **M2 高性能 GPU 直写视频（已完成）**：打通 `drdynvc` + `ironrdp-egfx`（`RDPGFX V10.7 AVC420` + ZGFX 分片封装）+ `SurfaceFlinger -> MediaCodec.createInputSurface()` GPU 零拷贝直写 H.264 管线 + 16px 对齐居中视口映射 + GOP 安全背压与丢帧自动 `request_keyframe` + 无缝横竖屏旋转（`Ctrl+Alt+Shift+R`）+ 非 EGFX 客户端自动 RGBA 回退；已在 Android 13 与 Android 16 实测通过。
+- **M3 交互完善、Kotlin 伴生设置 App 与模块服务化（下一步）**：完成屏幕物理息屏控制（`setDisplayPowerMode`）、Unicode 文本输入、`uinput` 回退实装、**Kotlin + Jetpack Compose 伴生配置 App（`rdps-manager.apk`）**、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`）打包 `.zip` 与 `.rdp`/`.cer` 导出；完成 AC-1 ~ AC-7 全部验收。
+- **M4 演进（可选 P2）**：**Mode 2 独立 PC 分辨率虚拟桌面模式（`display_mode = "desktop"`）**、动态窗口自适应（`MS-RDPEDISP`）、自适应码率、多指触摸（`MS-RDPEI`）、音频/剪贴板。
 
 ## 9. 风险与缓解
 
