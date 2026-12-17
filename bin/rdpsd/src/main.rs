@@ -2,6 +2,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -10,7 +11,7 @@ use rdps_common::{
     config::DEFAULT_CONFIG_PATH,
 };
 use rdps_input::probe_uinput;
-use rdps_server::{ServerTlsIdentity, build_rdp_server};
+use rdps_server::{ServerTlsIdentity, build_rdp_server, parse_shortcuts_from_config};
 use rdps_video::{SessionSourceConfig, run_helper_probe};
 
 #[derive(Debug, Parser)]
@@ -27,6 +28,26 @@ struct Cli {
     /// Path to `rdps-helper.dex` (auto-detected alongside binary if omitted).
     #[arg(long)]
     helper_dex: Option<PathBuf>,
+
+    /// Detach and run `rdpsd` independently in the background (manages `rdpsd.pid` & `rdpsd.log`).
+    #[arg(long)]
+    daemon: bool,
+
+    /// Boot entrypoint for `service.sh`: launches background `--daemon` only when `autostart = true`.
+    #[arg(long)]
+    boot_start: bool,
+
+    /// Validate config/shortcuts and hot-reload the running background `rdpsd` daemon (`SIGHUP`).
+    #[arg(long)]
+    reload: bool,
+
+    /// Gracefully stop the running background `rdpsd` daemon.
+    #[arg(long)]
+    stop: bool,
+
+    /// Show daemon running state, autostart, shortcuts, and TLS fingerprints.
+    #[arg(long)]
+    status: bool,
 
     /// Validate configuration and print redacted summary.
     #[arg(long)]
@@ -56,7 +77,7 @@ struct Cli {
     #[arg(long)]
     probe: bool,
 
-    /// Emit JSON output (used with `--probe` or `--fingerprint`).
+    /// Emit JSON output (used with `--status`, `--probe`, or `--fingerprint`).
     #[arg(long)]
     json: bool,
 
@@ -106,6 +127,7 @@ async fn main() -> Result<()> {
 
     if cli.check_config {
         let cfg = RdpsConfig::load_or_default(&cli.config)?;
+        parse_shortcuts_from_config(&cfg)?;
         println!("# Config path: {}", cli.config.display());
         println!(
             "# Credentials configured: {}",
@@ -113,6 +135,34 @@ async fn main() -> Result<()> {
         );
         print!("{}", cfg.redacted_toml()?);
         return Ok(());
+    }
+
+    if cli.status {
+        return print_daemon_status(&cli);
+    }
+
+    if cli.stop {
+        return stop_background_daemon(&cli.config);
+    }
+
+    if cli.reload {
+        return reload_background_daemon(&cli);
+    }
+
+    if cli.boot_start {
+        let cfg = RdpsConfig::load_or_default(&cli.config)?;
+        if !cfg.autostart {
+            println!(
+                "Autostart is disabled in {}; skipping boot startup",
+                cli.config.display()
+            );
+            return Ok(());
+        }
+        return spawn_detached_daemon(&cli);
+    }
+
+    if cli.daemon {
+        return spawn_detached_daemon(&cli);
     }
 
     if cli.fingerprint || cli.export_cert.is_some() {
@@ -156,70 +206,161 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let cfg = RdpsConfig::load_or_default(&cli.config)?;
-    init_tracing(&cfg.log_level);
+    run_foreground_supervisor(&cli).await
+}
 
-    if !cfg.is_credentials_configured() {
-        tracing::warn!(
-            config = %cli.config.display(),
-            "No credentials configured (username / nt_hash missing); staying in unconfigured standby without binding TCP {}:{}",
-            cfg.bind_addr,
-            cfg.port
-        );
-        wait_for_shutdown_signal().await?;
-        tracing::info!("Shutting down rdpsd cleanly from standby");
-        return Ok(());
-    }
+async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
+    let initial_cfg = RdpsConfig::load_or_default(&cli.config)?;
+    parse_shortcuts_from_config(&initial_cfg)?;
+    init_tracing(&initial_cfg.log_level);
 
-    let tls = ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key)?;
-    tracing::info!(
-        cert = %cfg.tls_cert.display(),
-        generated_fresh = tls.generated_fresh,
-        sha256 = %tls.sha256_fingerprint,
-        sha1 = %tls.sha1_fingerprint,
-        "Loaded TLS 1.2+ RSA-2048 server identity"
-    );
+    let pid_file = RdpsConfig::pid_file_path(&cli.config);
+    let _pid_guard = write_pid_file(&pid_file);
 
-    let bind_addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port)
-        .parse()
-        .with_context(|| format!("invalid bind address '{}:{}'", cfg.bind_addr, cfg.port))?;
-
-    let source = if cli.mock_source {
-        SessionSourceConfig::Mock {
-            logical_width: 1080,
-            logical_height: 2400,
-            fps: cfg.fps,
+    loop {
+        let cfg = RdpsConfig::load_or_default(&cli.config)?;
+        if let Err(err) = parse_shortcuts_from_config(&cfg) {
+            tracing::error!(error = %err, "invalid shortcut binding in config");
+            return Err(err);
         }
-    } else {
-        SessionSourceConfig::AndroidHelper {
-            helper_dex: resolve_helper_dex(cli.helper_dex.as_deref()),
-            uid_policy: cfg.helper_uid,
-            fps: cfg.fps,
-        }
-    };
 
-    let mut server = build_rdp_server(bind_addr, &cfg, tls, source)?;
-    let handle = server.handle().clone();
-
-    tracing::info!(
-        %bind_addr,
-        user = %cfg.username,
-        policy = ?cfg.single_client_policy,
-        mock_source = cli.mock_source,
-        "rdpsd listening for standard RDP connections (Hybrid TLS + CredSSP/NTLMv2 enforced)"
-    );
-
-    tokio::select! {
-        res = server.run() => {
-            if let Err(err) = res {
-                tracing::error!(error = %format!("{err:#}"), "RDP server exited with error");
-                return Err(anyhow::anyhow!("RDP server failed: {err}"));
+        if !cfg.is_credentials_configured() {
+            tracing::warn!(
+                config = %cli.config.display(),
+                "No credentials configured (username / nt_hash missing); staying in unconfigured standby without binding TCP {}:{}",
+                cfg.bind_addr,
+                cfg.port
+            );
+            match wait_for_shutdown_or_reload().await? {
+                SupervisorSignal::Shutdown => {
+                    tracing::info!("Shutting down rdpsd cleanly from standby");
+                    return Ok(());
+                }
+                SupervisorSignal::Reload => {
+                    tracing::info!("SIGHUP received in standby; re-evaluating configuration");
+                    continue;
+                }
             }
         }
-        sig = wait_for_shutdown_signal() => {
-            sig?;
-            tracing::info!("Shutdown signal received; stopping RDP server");
-            let _ = handle.quit("daemon shutdown signal");
+
+        let tls = ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key)?;
+        tracing::info!(
+            cert = %cfg.tls_cert.display(),
+            generated_fresh = tls.generated_fresh,
+            sha256 = %tls.sha256_fingerprint,
+            sha1 = %tls.sha1_fingerprint,
+            "Loaded TLS 1.2+ RSA-2048 server identity"
+        );
+
+        let bind_addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port)
+            .parse()
+            .with_context(|| format!("invalid bind address '{}:{}'", cfg.bind_addr, cfg.port))?;
+
+        let source = if cli.mock_source {
+            SessionSourceConfig::Mock {
+                logical_width: 1080,
+                logical_height: 2400,
+                fps: cfg.fps,
+            }
+        } else {
+            SessionSourceConfig::AndroidHelper {
+                helper_dex: resolve_helper_dex(cli.helper_dex.as_deref()),
+                uid_policy: cfg.helper_uid,
+                fps: cfg.fps,
+            }
+        };
+
+        let (mut server, reload_handle) = build_rdp_server(bind_addr, &cfg, tls, source)?;
+        let server_handle = server.handle().clone();
+
+        tracing::info!(
+            %bind_addr,
+            user = %cfg.username,
+            autostart = cfg.autostart,
+            policy = ?cfg.single_client_policy,
+            shortcut_back = %cfg.shortcut_back,
+            shortcut_home = %cfg.shortcut_home,
+            shortcut_recents = %cfg.shortcut_recents,
+            rotation_shortcut = %cfg.rotation_shortcut,
+            mock_source = cli.mock_source,
+            "rdpsd listening for standard RDP connections (Hybrid TLS + CredSSP/NTLMv2 enforced)"
+        );
+
+        let active_bind = (
+            cfg.bind_addr.clone(),
+            cfg.port,
+            cfg.single_client_policy,
+            cfg.tls_cert.clone(),
+            cfg.tls_key.clone(),
+        );
+        let config_path = cli.config.clone();
+
+        let exit_reason = {
+            let server_fut = server.run();
+            tokio::pin!(server_fut);
+
+            loop {
+                tokio::select! {
+                    res = &mut server_fut => {
+                        if let Err(err) = res {
+                            tracing::error!(error = %format!("{err:#}"), "RDP server exited with error");
+                            return Err(anyhow::anyhow!("RDP server failed: {err}"));
+                        }
+                        break SupervisorSignal::Shutdown;
+                    }
+                    sig = wait_for_shutdown_or_reload() => {
+                        match sig? {
+                            SupervisorSignal::Shutdown => {
+                                tracing::info!("Shutdown signal received; stopping RDP server");
+                                let _ = server_handle.quit("daemon shutdown signal");
+                                break SupervisorSignal::Shutdown;
+                            }
+                            SupervisorSignal::Reload => {
+                                match RdpsConfig::load_or_default(&config_path) {
+                                    Ok(new_cfg) => {
+                                        let next_bind = (
+                                            new_cfg.bind_addr.clone(),
+                                            new_cfg.port,
+                                            new_cfg.single_client_policy,
+                                            new_cfg.tls_cert.clone(),
+                                            new_cfg.tls_key.clone(),
+                                        );
+                                        if !new_cfg.is_credentials_configured() || next_bind != active_bind {
+                                            tracing::info!(
+                                                "Reload requires listener re-bind or standby transition; restarting listener loop"
+                                            );
+                                            let _ = server_handle.quit("listener reload");
+                                            break SupervisorSignal::Reload;
+                                        }
+                                        match reload_handle.reload_from_config(&new_cfg) {
+                                            Ok(()) => {
+                                                tracing::info!(
+                                                    user = %new_cfg.username,
+                                                    shortcut_back = %new_cfg.shortcut_back,
+                                                    shortcut_home = %new_cfg.shortcut_home,
+                                                    shortcut_recents = %new_cfg.shortcut_recents,
+                                                    rotation_shortcut = %new_cfg.rotation_shortcut,
+                                                    "Hot-reloaded credentials and navigation shortcuts in-place without dropping active session"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(error = %format!("{err:#}"), "Rejected SIGHUP reload; keeping previous valid config");
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "Failed to parse config during SIGHUP reload; keeping previous config");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if matches!(exit_reason, SupervisorSignal::Shutdown) {
+            break;
         }
     }
 
@@ -227,26 +368,292 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() -> Result<()> {
+enum SupervisorSignal {
+    Shutdown,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Reload,
+}
+
+async fn wait_for_shutdown_or_reload() -> Result<SupervisorSignal> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm =
             signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        let mut sighup =
+            signal(SignalKind::hangup()).context("failed to install SIGHUP handler")?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res.context("failed waiting for SIGINT")?;
+                Ok(SupervisorSignal::Shutdown)
             }
-            _ = sigterm.recv() => {}
+            _ = sigterm.recv() => Ok(SupervisorSignal::Shutdown),
+            _ = sighup.recv() => Ok(SupervisorSignal::Reload),
         }
-        Ok(())
     }
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c()
             .await
-            .context("failed waiting for Ctrl-C")
+            .context("failed waiting for Ctrl-C")?;
+        Ok(SupervisorSignal::Shutdown)
     }
+}
+
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_pid_file(pid_path: &Path) -> Option<PidFileGuard> {
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let pid_str = format!("{}\n", std::process::id());
+    if std::fs::write(pid_path, pid_str).is_ok() {
+        Some(PidFileGuard {
+            path: pid_path.to_path_buf(),
+        })
+    } else {
+        None
+    }
+}
+
+fn query_running_daemon_pid(config_path: &Path) -> Option<u32> {
+    let pid_path = RdpsConfig::pid_file_path(config_path);
+    let raw = std::fs::read_to_string(&pid_path).ok()?;
+    let pid: u32 = raw.trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        // Verify the PID is alive and belongs to `rdpsd` (prevents stale PID reuse false positives).
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+        if !alive {
+            let _ = std::fs::remove_file(&pid_path);
+            return None;
+        }
+        let comm_path = format!("/proc/{pid}/comm");
+        if let Ok(comm) = std::fs::read_to_string(&comm_path)
+            && !comm.trim().contains("rdpsd")
+        {
+            return None;
+        }
+        Some(pid)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn spawn_detached_daemon(cli: &Cli) -> Result<()> {
+    let cfg = RdpsConfig::load_or_default(&cli.config)?;
+    parse_shortcuts_from_config(&cfg)?;
+
+    if let Some(existing_pid) = query_running_daemon_pid(&cli.config) {
+        println!("rdpsd is already running in background (pid={existing_pid})");
+        return Ok(());
+    }
+
+    let runtime_dir = RdpsConfig::runtime_dir(&cli.config);
+    std::fs::create_dir_all(&runtime_dir)
+        .with_context(|| format!("failed to create {}", runtime_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let log_path = RdpsConfig::log_file_path(&cli.config);
+    let log_out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open daemon log at {}", log_path.display()))?;
+    let log_err = log_out
+        .try_clone()
+        .context("failed to duplicate daemon log file handle")?;
+
+    let exe = std::env::current_exe().context("failed to locate current rdpsd executable")?;
+    let mut cmd = StdCommand::new(exe);
+    cmd.arg("--config")
+        .arg(&cli.config)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_out))
+        .stderr(std::process::Stdio::from(log_err));
+
+    if let Some(dex) = &cli.helper_dex {
+        cmd.arg("--helper-dex").arg(dex);
+    }
+    if cli.mock_source {
+        cmd.arg("--mock-source");
+    }
+
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            // Detach into independent session so closing App/su shell never kills rdpsd.
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
+    let child = cmd
+        .spawn()
+        .context("failed to spawn detached rdpsd daemon")?;
+    let spawned_pid = child.id();
+
+    // Wait briefly for PID file creation so `--status` immediately sees the running instance.
+    for _ in 0..20 {
+        if query_running_daemon_pid(&cli.config).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    println!(
+        "Started rdpsd in background (pid={spawned_pid}, log={})",
+        log_path.display()
+    );
+    Ok(())
+}
+
+fn reload_background_daemon(cli: &Cli) -> Result<()> {
+    let cfg = RdpsConfig::load_or_default(&cli.config)?;
+    parse_shortcuts_from_config(&cfg)?;
+
+    let Some(pid) = query_running_daemon_pid(&cli.config) else {
+        println!("rdpsd is not currently running; starting background daemon with new config...");
+        return spawn_detached_daemon(cli);
+    };
+
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
+        if rc != 0 {
+            bail!(
+                "failed to send SIGHUP to rdpsd (pid={pid}): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        println!("Reloaded rdpsd configuration via SIGHUP (pid={pid})");
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        bail!("SIGHUP reload requires a Unix/Android host (pid={pid})")
+    }
+}
+
+fn stop_background_daemon(config_path: &Path) -> Result<()> {
+    let Some(pid) = query_running_daemon_pid(config_path) else {
+        println!("rdpsd is not running");
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            bail!(
+                "failed to send SIGTERM to rdpsd (pid={pid}): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        for _ in 0..30 {
+            if query_running_daemon_pid(config_path).is_none() {
+                println!("Stopped rdpsd (pid={pid})");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let _ = std::fs::remove_file(RdpsConfig::pid_file_path(config_path));
+        println!("Force-stopped unresponsive rdpsd (pid={pid})");
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        bail!("SIGTERM stop requires a Unix/Android host (pid={pid})")
+    }
+}
+
+fn print_daemon_status(cli: &Cli) -> Result<()> {
+    let cfg = RdpsConfig::load_or_default(&cli.config)?;
+    let pid = query_running_daemon_pid(&cli.config);
+    let running = pid.is_some();
+    let creds_ok = cfg.is_credentials_configured();
+
+    let (sha256_fp, sha1_fp) = if cfg.tls_cert.exists() && cfg.tls_key.exists() {
+        match ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key) {
+            Ok(tls) => (Some(tls.sha256_fingerprint), Some(tls.sha1_fingerprint)),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    if cli.json {
+        let out = serde_json::json!({
+            "running": running,
+            "pid": pid,
+            "autostart": cfg.autostart,
+            "credentials_configured": creds_ok,
+            "standby": running && !creds_ok,
+            "bind_addr": cfg.bind_addr,
+            "port": cfg.port,
+            "username": cfg.username,
+            "mouse_back_button": cfg.mouse_back_button,
+            "shortcut_back": cfg.shortcut_back,
+            "shortcut_home": cfg.shortcut_home,
+            "shortcut_recents": cfg.shortcut_recents,
+            "rotation_shortcut": cfg.rotation_shortcut,
+            "sha256_fingerprint": sha256_fp,
+            "sha1_fingerprint": sha1_fp,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "State       : {}",
+            match (running, creds_ok) {
+                (true, true) => format!("RUNNING (pid={})", pid.unwrap()),
+                (true, false) => format!("STANDBY - awaiting password (pid={})", pid.unwrap()),
+                (false, _) => "STOPPED".to_string(),
+            }
+        );
+        println!("Autostart   : {}", cfg.autostart);
+        println!("Listen      : {}:{}", cfg.bind_addr, cfg.port);
+        println!("Username    : {} (configured={creds_ok})", cfg.username);
+        println!(
+            "Shortcuts   : Back='{}', Home='{}', Recents='{}', Rotate='{}'",
+            cfg.shortcut_back, cfg.shortcut_home, cfg.shortcut_recents, cfg.rotation_shortcut
+        );
+        if let (Some(s256), Some(s1)) = (sha256_fp, sha1_fp) {
+            println!("SHA-256     : {s256}");
+            println!("SHA-1       : {s1}");
+        }
+    }
+    Ok(())
 }
 
 fn init_tracing(level: &str) {

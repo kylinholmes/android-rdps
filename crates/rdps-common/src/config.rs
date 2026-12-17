@@ -11,6 +11,8 @@ use crate::auth::{AuthError, parse_nt_hash_hex};
 pub const DEFAULT_CONFIG_PATH: &str = "/data/adb/rdpsd/rdpsd.toml";
 pub const DEFAULT_CERT_PATH: &str = "/data/adb/rdpsd/tls/cert.pem";
 pub const DEFAULT_KEY_PATH: &str = "/data/adb/rdpsd/tls/key.pem";
+pub const DEFAULT_PID_FILENAME: &str = "rdpsd.pid";
+pub const DEFAULT_LOG_FILENAME: &str = "rdpsd.log";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -69,6 +71,7 @@ pub enum SingleClientPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RdpsConfig {
+    pub autostart: bool,
     pub bind_addr: String,
     pub port: u16,
     pub allowed_cidrs: Vec<IpNet>,
@@ -86,6 +89,10 @@ pub struct RdpsConfig {
     pub helper_uid: HelperUidPolicy,
     pub turn_screen_off: bool,
     pub default_orientation: Option<String>,
+    pub mouse_back_button: bool,
+    pub shortcut_back: String,
+    pub shortcut_home: String,
+    pub shortcut_recents: String,
     pub rotation_shortcut: String,
     pub restore_rotation: bool,
     pub single_client_policy: SingleClientPolicy,
@@ -95,6 +102,7 @@ pub struct RdpsConfig {
 impl Default for RdpsConfig {
     fn default() -> Self {
         Self {
+            autostart: true,
             bind_addr: "0.0.0.0".to_string(),
             port: 3389,
             allowed_cidrs: Vec::new(),
@@ -112,6 +120,10 @@ impl Default for RdpsConfig {
             helper_uid: HelperUidPolicy::Auto,
             turn_screen_off: false,
             default_orientation: None,
+            mouse_back_button: true,
+            shortcut_back: "Esc".to_string(),
+            shortcut_home: "Win|Ctrl+Alt+H".to_string(),
+            shortcut_recents: "Menu|Ctrl+Alt+Tab".to_string(),
             rotation_shortcut: "Ctrl+Alt+Shift+R".to_string(),
             restore_rotation: true,
             single_client_policy: SingleClientPolicy::Preempt,
@@ -155,6 +167,23 @@ impl RdpsConfig {
             parse_nt_hash_hex(&self.nt_hash)?;
         }
         Ok(())
+    }
+
+    /// Returns the runtime directory adjacent to `config_path` (default `/data/adb/rdpsd`).
+    pub fn runtime_dir(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/data/adb/rdpsd"))
+    }
+
+    pub fn pid_file_path(config_path: &Path) -> PathBuf {
+        Self::runtime_dir(config_path).join(DEFAULT_PID_FILENAME)
+    }
+
+    pub fn log_file_path(config_path: &Path) -> PathBuf {
+        Self::runtime_dir(config_path).join(DEFAULT_LOG_FILENAME)
     }
 
     /// Returns true only when both `username` and a valid 32-hex `nt_hash` are configured.

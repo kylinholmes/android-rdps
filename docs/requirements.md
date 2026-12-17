@@ -79,9 +79,13 @@ flowchart LR
 - **FR-4.1 互补双输入后端（自动探测 + 可配）**：
   - **主后端（`input_manager`）**：`helper` 侧调用 `InputManager.injectInputEvent`，直接注入 `MotionEvent(SOURCE_MOUSE)`（精确绝对坐标、零指针加速漂移、支持悬停/左中右键/滚轮/拖选，旋转后天然对齐）与 `KeyEvent`。
   - **回退后端（`uinput`）**：`rdpsd`（root）侧通过 `/dev/uinput` 注入（适配 MIUI/HyperOS 等关闭安全调试限制 `injectInputEvent` 的 ROM），使用 `EV_KEY` 键盘 + `INPUT_PROP_DIRECT` 绝对触控（含旋转坐标变换）+ 独立 `REL_WHEEL` 滚轮设备。
-- **FR-4.2 键盘、导航键与中文输入**：
+- **FR-4.2 键盘、“三大金刚”自定义快捷键绑定与中文输入**：
   - 支持 RDP FastPath Set 1 扫描码（含 E0 扩展键）及修饰键组合。
-  - 支持常用 Android 导航键与电源键映射（如 `Win` → Home、`Esc`/鼠标侧键 → Back、`Alt+Tab` → 多任务、可配唤醒快捷键 → Wakeup）。
+  - **可自定义“三大金刚”导航快捷键**：支持在配置文件与伴生 App 中自由绑定 PC 键盘快捷键（支持单键、修饰键组合及 `|` 多键别名，也可设为 `none` 放行原始 `Esc` 给终端/编辑器应用）到 Android 三大系统导航键：
+    - **返回（Back → `KEYCODE_BACK`）**：`shortcut_back`（默认 `Esc`，同时支持鼠标侧键 X1 返回）
+    - **主页（Home → `KEYCODE_HOME`）**：`shortcut_home`（默认 `Win|Ctrl+Alt+H`，兼顾全屏与窗口化 `mstsc`）
+    - **多任务（Recents → `KEYCODE_APP_SWITCH`）**：`shortcut_recents`（默认 `Menu|Ctrl+Alt+Tab`）
+  - 命中任意导航快捷键或旋转快捷键（`rotation_shortcut`）时，自动先向 Android 补发所有当前按住修饰键的 `KEY_UP`，彻底杜绝粘键。
   - 支持接收 `FASTPATH_INPUT_EVENT_UNICODE` 转发文本/中文字符（`input_manager` 后端支持；`uinput` 回退模式下文档明确限定为物理键码）。
 - **FR-4.3 坐标映射、双光标消除与防粘键**：
   - 客户端鼠标坐标减去居中偏移 `(ox, oy)` 后线性映射到当前 display 0 逻辑分辨率（区域外点击忽略）。
@@ -108,15 +112,19 @@ flowchart LR
 
 - **FR-6.1 原生伴生管理 App（`rdps-manager.apk`，Kotlin + Jetpack Compose Material 3）**：面向 Magisk / KernelSU / APatch 全生态提供开箱即用的桌面管理入口（纯 CLI Gradle 构建，随模块内置安装或通过模块卡片 `action.sh` 一键拉起，不依赖第三方 WebUI 启动器）：
   - 服务状态（含未配置待机引导）、本机各网卡 IP/端口、TLS 证书 **SHA-256 与 SHA-1 双指纹**展示与一键复制
-  - 启动 / 停止 / 重启服务（通过 `libsu` / `su -c` 调用白名单 `rdpsd` CLI）
+  - **独立后台守护、热重载（Reload）与开机自启动开关**：
+    - 支持一键将 `rdpsd` 脱离前台进程独立切入后台常驻运行（`--daemon` / `setsid` + PID 管理，划掉 App 不影响后台服务）或一键停止（`--stop`）；
+    - 支持修改配置/密码/快捷键后一键 **`Reload` 热重载**（`--reload` / `SIGHUP`：不中断当前已连上的 RDP 会话即可实时生效新密码与快捷键；若首次配密走出待机态或更改了监听端口则自动平滑重绑）；
+    - 提供独立的 **“开机自启动”（`autostart`）** 开关，`service.sh` 开机后按该开关决定是否自动后台拉起 `rdpsd`。
   - 设置用户名与密码（支持**一键生成 16 位强随机密码**与复制；严格通过 `stdin` 管道调用 `rdpsd --set-password` 计算并原子写入 `nt_hash`，不回显明文、不走 CLI 参数）
-  - 图形化修改常用配置并校验生效（监听端口、网段白名单 `allowed_cidrs`、帧率、码率、`max_long_edge`、输入后端、息屏熄背光、单客户端策略、旋转快捷键与恢复开关、日志级别）
+  - **可视化绑定“三大金刚”与旋转快捷键**：在 App 内直接绑定/修改 PC 端触发 **返回（Back）、主页（Home）、多任务（Recents）** 及 **横竖屏旋转** 的快捷键组合，保存并 Reload 即刻生效
+  - 图形化修改常用配置并校验生效（监听端口、网段白名单 `allowed_cidrs`、帧率、码率、`max_long_edge`、输入后端、息屏熄背光、单客户端策略、旋转恢复开关、日志级别）
   - 一键执行 ROM 适配自检（`rdpsd --probe --json`）并结构化展示各子项结果
   - 查看滚动日志、一键导出 `.rdp` 配置与 `.cer` 证书并调用 Android 系统分享菜单发送至 PC
 - **FR-6.2 模块 Action 入口（`action.sh`）与可选 `webroot/`**：适配 Magisk / KernelSU / APatch 模块卡片操作按钮：若已安装伴生 App 则直接 `am start` 拉起配置界面，同时在终端输出当前运行状态、监听地址与双指纹，支持无界面一键启停切换（可选保留轻量 `webroot/` 兼容 KSU/APatch 内置 WebUI）。
 - **FR-6.3 CLI 与配置项（最小集）**：
-  - CLI 子命令/参数：`--version`、`--check-config`、`--hash-password`（stdin 读取）、`--set-password --user <name>`（stdin 读取）、`--fingerprint [--json]`、`--probe [--json]`、`--export-rdp`、`--export-cert`。
-  - 配置项：`bind_addr`、`port`、`allowed_cidrs`、`username`、`nt_hash`、`strict_domain`（可选）、`tls_cert`、`tls_key`、`fps`、`bitrate_kbps`、`max_long_edge`（默认 1920）、`keyframe_interval_s`、`input_backend`（`auto|input_manager|uinput`）、`helper_uid`（`auto|shell|root`）、`turn_screen_off`（默认 false）、`default_orientation`、`rotation_shortcut`、`restore_rotation`（默认 true）、`single_client_policy`（`preempt|reject`）、`log_level`。
+  - CLI 子命令/参数：`--version`、`--daemon`（独立后台常驻）、`--boot-start`（按 `autostart` 决定开机是否拉起）、`--reload`（热重载配置/凭据）、`--stop`、`--status [--json]`、`--check-config`、`--hash-password`（stdin 读取）、`--set-password --user <name>`（stdin 读取）、`--fingerprint [--json]`、`--probe [--json]`、`--export-rdp`、`--export-cert`。
+  - 配置项：`autostart`（默认 true）、`bind_addr`、`port`、`allowed_cidrs`、`username`、`nt_hash`、`strict_domain`（可选）、`tls_cert`、`tls_key`、`fps`、`bitrate_kbps`、`max_long_edge`（默认 1920）、`keyframe_interval_s`、`input_backend`（`auto|input_manager|uinput`）、`helper_uid`（`auto|shell|root`）、`turn_screen_off`（默认 false）、`default_orientation`、`shortcut_back`（默认 `Esc`）、`shortcut_home`（默认 `Win|Ctrl+Alt+H`）、`shortcut_recents`（默认 `Menu|Ctrl+Alt+Tab`）、`rotation_shortcut`（默认 `Ctrl+Alt+Shift+R`）、`restore_rotation`（默认 true）、`single_client_policy`（`preempt|reject`）、`log_level`。
 
 ## 5. 非功能需求
 

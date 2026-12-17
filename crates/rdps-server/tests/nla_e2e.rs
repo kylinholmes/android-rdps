@@ -271,7 +271,7 @@ async fn e2e_nla_auth_domain_prefix_frames_and_fastpath_input() {
     };
     cfg.validate().unwrap();
 
-    let mut server = build_rdp_server(
+    let (mut server, reload_handle) = build_rdp_server(
         "127.0.0.1:0".parse().unwrap(),
         &cfg,
         tls,
@@ -282,6 +282,12 @@ async fn e2e_nla_auth_domain_prefix_frames_and_fastpath_input() {
         },
     )
     .unwrap();
+    // Verify live reload of customizable "三大金刚" shortcuts succeeds without error.
+    let mut updated_cfg = cfg.clone();
+    updated_cfg.shortcut_back = "Alt+Left".to_string();
+    updated_cfg.shortcut_home = "Ctrl+Alt+H".to_string();
+    updated_cfg.shortcut_recents = "Ctrl+Alt+Tab".to_string();
+    reload_handle.reload_from_config(&updated_cfg).unwrap();
     let handle = server.handle().clone();
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

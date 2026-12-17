@@ -144,12 +144,17 @@ android-rdps/
    └─ rdps-helper.dex  # Java helper dex
 
 /data/adb/rdpsd/       # 权限 0700（模块卸载或升级时持久化）
-├─ rdpsd.toml          # 权限 0600
+├─ rdpsd.toml          # 权限 0600（含 autostart、凭据哈希、三大金刚快捷键绑定等）
+├─ rdpsd.pid           # 后台守护 PID 文件（校验 /proc/<pid>/comm 防误杀）
 ├─ tls/{cert.pem,key.pem} # 权限 0600
-└─ rdpsd.log           # 滚动日志
+└─ rdpsd.log           # 后台守护滚动日志
 ```
 
-- **Kotlin 伴生设置 App 安全设计**：采用纯 Kotlin + Jetpack Compose（Material 3）编写，纯命令行 Gradle Wrapper 即可编译打包，在纯 Magisk（无内置 WebUI 宿主）、KernelSU 与 APatch 上均提供一致的原生桌面图标与模块卡片入口。App 不直接拼接自由 shell 改配置文件，而是通过 root shell（`libsu` / `su -c`）调用 `rdpsd` 提供的结构化 CLI（`--check-config`、`--fingerprint --json`、`--probe --json`、`--set-password --user <name>`、`--export-cert`）；其中设置密码**严格通过 `stdin` 管道传入**（严禁作为 CLI 参数，杜绝 `/proc/<pid>/cmdline` 或日志泄漏），内置“一键生成 16 位强随机密码”、双指纹复制及 `.rdp`/`.cer` 系统分享导出。
+- **独立后台守护、开机自启与热重载（Reload）机制**：
+  - **自己后台运行（`--daemon`）**：调用 `setsid()` 脱离控制终端与父进程会话，将标准输出重定向至 `/data/adb/rdpsd/rdpsd.log` 并记录 `/data/adb/rdpsd/rdpsd.pid`（启动前通过 `/proc/<pid>/comm` 核验防重复拉起），App 退出或被系统回收后 `rdpsd` 仍在后台独立常驻。
+  - **开机自启开关（`autostart` + `--boot-start`）**：`service.sh` 在 `sys.boot_completed=1` 后执行 `rdpsd --boot-start`；若用户在 App 中关闭了 `autostart`，则直接安静退出不驻留后台；若开启则自动切入 `--daemon` 后台守护。
+  - **平滑热重载（`--reload` + `SIGHUP`）**：App 保存配置后调用 `rdpsd --reload`。先做完整 TOML 与快捷键语法校验；若监听地址/端口未变且守护进程在线，向其发送 `SIGHUP` 在线热更新 NLA 凭据、“三大金刚”/旋转快捷键及会话参数（**不断开当前活跃 RDP 连接**）；若此前处于未配密待机态或修改了监听端口，则自动唤醒监听或平滑重启守护进程。
+- **Kotlin 伴生设置 App 安全设计**：采用纯 Kotlin + Jetpack Compose（Material 3）编写，纯命令行 Gradle Wrapper 即可编译打包，在纯 Magisk（无内置 WebUI 宿主）、KernelSU 与 APatch 上均提供一致的原生桌面图标与模块卡片入口。App 通过 root shell（`libsu` / `su -c`）调用 `rdpsd` 结构化 CLI（`--status --json`、`--daemon`、`--reload`、`--stop`、`--check-config`、`--fingerprint --json`、`--probe --json`、`--set-password --user <name>`、`--export-cert`）；设置密码**严格通过 `stdin` 管道传入**，内置“一键生成 16 位强随机密码”、**“三大金刚”（返回/主页/多任务）可视化快捷键录制与绑定**、开机自启开关、双指纹复制及 `.rdp`/`.cer` 系统分享导出。
 - **`action.sh` 双模兜底**：点击模块卡片 Action 按钮时，若伴生 App 已安装则自动 `am start` 打开图形设置页，同时在控制台打印运行状态、监听 IP/端口与 TLS 双指纹（SHA-256 与 SHA-1）。
 
 ## 5. Rust 侧设计
@@ -233,7 +238,7 @@ stateDiagram-v2
 2. **统一 `InputBackend` 抽象**：
    - **主实现 `InputManagerBackend`（经 IPC 发给 `helper`）**：
      - 指针：构造 `MotionEvent(SOURCE_MOUSE)`，准确映射 `ACTION_HOVER_MOVE`、`ACTION_DOWN/MOVE/UP`、`BUTTON_PRIMARY/SECONDARY/TERTIARY`、`ACTION_SCROLL`（`AXIS_VSCROLL` / `AXIS_HSCROLL`）；
-     - 键盘与导航：RDP Set 1 扫描码 → Android `KeyEvent` keycode，支持 `Win`→`KEYCODE_HOME`、`Esc`/侧键→`KEYCODE_BACK`、`Alt+Tab`→`KEYCODE_APP_SWITCH`、唤醒快捷键→`KEYCODE_WAKEUP`；
+     - 键盘与可配置“三大金刚”快捷键：RDP Set 1 扫描码 → Android `KeyEvent` keycode；内置通用快捷键解析器（`HotkeySet`，支持 `Ctrl`/`Alt`/`Shift`/`Win` 任意组合与 `|` 多别名，如 `shortcut_back = "Esc"`、`shortcut_home = "Win|Ctrl+Alt+H"`、`shortcut_recents = "Menu|Ctrl+Alt+Tab"`、`rotation_shortcut = "Ctrl+Alt+Shift+R"`，设为 `none` 时放行原始按键如 `KEYCODE_ESCAPE`），支持通过 `SIGHUP` / `--reload` 在线热更新；
      - 文本：支持 `FASTPATH_INPUT_EVENT_UNICODE` 注入字符/中文文本。
    - **回退实现 `UinputBackend`（`rdpsd` 直接操作 `/dev/uinput`）**：
      - 创建三类能力：标准 `EV_KEY` 键盘 + `INPUT_PROP_DIRECT` 绝对触控设备（`ABS_X: 0..physW`, `ABS_Y: 0..physH`, `BTN_TOUCH`，旋转时按 `rotation` 将逻辑坐标逆变换回物理竖屏轴向）+ 独立 `EV_REL(REL_WHEEL)` 滚轮设备。

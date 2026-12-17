@@ -10,13 +10,13 @@ use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, ConnectionInfo, ConnectionPolicy, Credentials, DesktopSize,
     DisplayContext, DisplayUpdate, KeyboardEvent, MouseButton, MouseEvent, NStatusCode,
     PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerResult,
+    RdpServerHandle, RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerResult,
 };
 use rdps_common::{RdpsConfig, SingleClientPolicy};
 use rdps_gfx::{ViewportLayout, compute_viewport};
 use rdps_input::{
-    PressedKeyTracker, ScancodeKey, is_rotation_hotkey, map_client_pointer,
-    scancode_to_android_keycode,
+    ANDROID_KEYCODE_BACK, InterceptedShortcut, ModifierState, PressedKeyTracker, ScancodeKey,
+    ShortcutBindings, map_client_pointer, scancode_to_android_keycode,
 };
 use rdps_video::{
     DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge, SessionEvent,
@@ -26,7 +26,6 @@ use rdps_video::{
 use crate::guard::{ConnectionGuard, DEFAULT_HANDSHAKE_CONCURRENCY};
 use crate::tls::ServerTlsIdentity;
 
-const ANDROID_KEYCODE_BACK: i32 = 4;
 const ANDROID_META_SHIFT_ON: i32 = 0x01;
 const ANDROID_META_ALT_ON: i32 = 0x02;
 const ANDROID_META_CTRL_ON: i32 = 0x1000;
@@ -36,18 +35,70 @@ const ANDROID_BUTTON_SECONDARY: i32 = 2;
 const ANDROID_BUTTON_TERTIARY: i32 = 4;
 const ANDROID_BUTTON_FORWARD: i32 = 16;
 
-/// Builds a configured, NLA-enforced (`Hybrid` TLS + CredSSP/NTLMv2) `RdpServer` ready to `.run()`.
+/// Handle allowing zero-downtime hot-reload (`SIGHUP` / `--reload`) of credentials and
+/// customizable "三大金刚" / rotation shortcut bindings while `RdpServer` is running.
+#[derive(Clone)]
+pub struct LiveReloadHandle {
+    server_handle: RdpServerHandle,
+    shared: Arc<Mutex<ActiveSessionState>>,
+}
+
+impl LiveReloadHandle {
+    pub fn reload_from_config(&self, cfg: &RdpsConfig) -> Result<()> {
+        cfg.validate()?;
+        let shortcuts = parse_shortcuts_from_config(cfg)?;
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.shortcuts = shortcuts;
+            st.mouse_back_button = cfg.mouse_back_button;
+        }
+
+        if cfg.is_credentials_configured() {
+            let strict_domain = cfg
+                .strict_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            self.server_handle
+                .set_credentials(Credentials {
+                    username: cfg.username.trim().to_string(),
+                    password: format!("$NTLM$:{}", cfg.nt_hash.trim()),
+                    domain: strict_domain,
+                })
+                .map_err(|e| anyhow::anyhow!("failed to queue live credential update: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_shortcuts_from_config(cfg: &RdpsConfig) -> Result<ShortcutBindings> {
+    ShortcutBindings::from_specs(
+        &cfg.shortcut_back,
+        &cfg.shortcut_home,
+        &cfg.shortcut_recents,
+        &cfg.rotation_shortcut,
+    )
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Builds a configured, NLA-enforced (`Hybrid` TLS + CredSSP/NTLMv2) `RdpServer` and its [`LiveReloadHandle`].
 pub fn build_rdp_server(
     bind_addr: SocketAddr,
     cfg: &RdpsConfig,
     tls: ServerTlsIdentity,
     source: SessionSourceConfig,
-) -> Result<RdpServer> {
+) -> Result<(RdpServer, LiveReloadHandle)> {
     if !cfg.is_credentials_configured() {
         bail!("refusing to build RDP server without configured username and nt_hash");
     }
 
-    let shared = Arc::new(Mutex::new(ActiveSessionState::default()));
+    let shortcuts = parse_shortcuts_from_config(cfg)?;
+    let shared = Arc::new(Mutex::new(ActiveSessionState {
+        shortcuts,
+        mouse_back_button: cfg.mouse_back_button,
+        ..ActiveSessionState::default()
+    }));
     let guard = ConnectionGuard::new(cfg.allowed_cidrs.clone(), DEFAULT_HANDSHAKE_CONCURRENCY);
     let policy = match cfg.single_client_policy {
         SingleClientPolicy::Preempt => ConnectionPolicy::Preempt,
@@ -61,7 +112,7 @@ pub fn build_rdp_server(
             shared: shared.clone(),
         })
         .with_display_handler(AndroidRdpDisplay {
-            shared,
+            shared: shared.clone(),
             source,
             desktop_size: DesktopSize {
                 width: 1280,
@@ -94,11 +145,17 @@ pub fn build_rdp_server(
         domain: strict_domain,
     }));
 
-    Ok(server)
+    let reload_handle = LiveReloadHandle {
+        server_handle: server.handle().clone(),
+        shared,
+    };
+
+    Ok((server, reload_handle))
 }
 
-#[derive(Default)]
 struct ActiveSessionState {
+    shortcuts: ShortcutBindings,
+    mouse_back_button: bool,
     viewport: Option<ViewportLayout>,
     display_info: Option<DisplayInfoSnapshot>,
     input_tx: Option<InputCommandSender>,
@@ -112,6 +169,32 @@ struct ActiveSessionState {
     ralt: bool,
     lshift: bool,
     rshift: bool,
+    lwin: bool,
+    rwin: bool,
+}
+
+impl Default for ActiveSessionState {
+    fn default() -> Self {
+        Self {
+            shortcuts: ShortcutBindings::default(),
+            mouse_back_button: true,
+            viewport: None,
+            display_info: None,
+            input_tx: None,
+            pressed_keys: PressedKeyTracker::new(),
+            mouse_x: 0,
+            mouse_y: 0,
+            mouse_buttons: 0,
+            lctrl: false,
+            rctrl: false,
+            lalt: false,
+            ralt: false,
+            lshift: false,
+            rshift: false,
+            lwin: false,
+            rwin: false,
+        }
+    }
 }
 
 impl ActiveSessionState {
@@ -125,6 +208,19 @@ impl ActiveSessionState {
 
     fn is_shift_held(&self) -> bool {
         self.lshift || self.rshift
+    }
+
+    fn is_win_held(&self) -> bool {
+        self.lwin || self.rwin
+    }
+
+    fn modifier_state(&self) -> ModifierState {
+        ModifierState {
+            ctrl: self.is_ctrl_held(),
+            alt: self.is_alt_held(),
+            shift: self.is_shift_held(),
+            win: self.is_win_held(),
+        }
     }
 
     fn meta_state(&self) -> i32 {
@@ -149,6 +245,8 @@ impl ActiveSessionState {
             (0x38, true) => self.ralt = down,
             (0x2A, false) => self.lshift = down,
             (0x36, false) => self.rshift = down,
+            (0x5B, true) => self.lwin = down,
+            (0x5C, true) => self.rwin = down,
             _ => {}
         }
     }
@@ -173,6 +271,8 @@ impl ActiveSessionState {
         self.ralt = false;
         self.lshift = false;
         self.rshift = false;
+        self.lwin = false;
+        self.rwin = false;
     }
 
     fn clear_session(&mut self) {
@@ -447,19 +547,31 @@ impl RdpServerInputHandler for AndroidRdpInput {
                     return;
                 }
                 st.update_modifier(code, extended, true);
-                if is_rotation_hotkey(
-                    code,
-                    extended,
-                    st.is_ctrl_held(),
-                    st.is_alt_held(),
-                    st.is_shift_held(),
-                ) {
-                    tracing::info!(
-                        "intercepted Ctrl+Alt+Shift+R rotation shortcut; flushing modifiers and rotating"
-                    );
+                let mods = st.modifier_state();
+
+                if let Some(intercepted) = st.shortcuts.match_keydown(code, extended, mods) {
                     st.flush_held_keys();
                     if let Some(tx) = &st.input_tx {
-                        tx.send(InputCommand::Rotate);
+                        match intercepted {
+                            InterceptedShortcut::RotateScreen => {
+                                tracing::info!(
+                                    "intercepted rotation shortcut; flushed modifiers and rotating"
+                                );
+                                tx.send(InputCommand::Rotate);
+                            }
+                            InterceptedShortcut::NavigateKey(nav_keycode) => {
+                                tx.send(InputCommand::Key {
+                                    keycode: nav_keycode,
+                                    down: true,
+                                    meta: 0,
+                                });
+                                tx.send(InputCommand::Key {
+                                    keycode: nav_keycode,
+                                    down: false,
+                                    meta: 0,
+                                });
+                            }
+                        }
                     }
                     return;
                 }
@@ -485,7 +597,10 @@ impl RdpServerInputHandler for AndroidRdpInput {
                     return;
                 }
                 st.update_modifier(code, extended, false);
-                st.pressed_keys.on_key_up(ScancodeKey { code, extended });
+                // Only emit KEY_UP if this key was forwarded (not consumed by a navigation/rotation shortcut).
+                if !st.pressed_keys.on_key_up(ScancodeKey { code, extended }) {
+                    return;
+                }
                 let meta = st.meta_state();
                 if let (Some(tx), Some(keycode)) =
                     (&st.input_tx, scancode_to_android_keycode(code, extended))
@@ -661,11 +776,13 @@ fn dispatch_mouse_button(
     pressed: bool,
 ) {
     if button == MouseButton::X1 {
-        tx.send(InputCommand::Key {
-            keycode: ANDROID_KEYCODE_BACK,
-            down: pressed,
-            meta: st.meta_state(),
-        });
+        if st.mouse_back_button {
+            tx.send(InputCommand::Key {
+                keycode: ANDROID_KEYCODE_BACK,
+                down: pressed,
+                meta: st.meta_state(),
+            });
+        }
         return;
     }
 
