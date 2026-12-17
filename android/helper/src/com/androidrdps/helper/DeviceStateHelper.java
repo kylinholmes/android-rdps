@@ -1,0 +1,200 @@
+package com.androidrdps.helper;
+
+import android.os.Build;
+import android.os.IBinder;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.lang.reflect.Method;
+
+public final class DeviceStateHelper {
+    private DeviceStateHelper() {}
+
+    public static final class RotationStatus {
+        public final boolean available;
+        public final int currentRotation;
+        public final int accelerometerRotation;
+        public final int userRotation;
+        public final String detail;
+
+        public RotationStatus(
+                boolean available,
+                int currentRotation,
+                int accelerometerRotation,
+                int userRotation,
+                String detail) {
+            this.available = available;
+            this.currentRotation = currentRotation;
+            this.accelerometerRotation = accelerometerRotation;
+            this.userRotation = userRotation;
+            this.detail = detail;
+        }
+    }
+
+    public static final class PowerStatus {
+        public final boolean screenInteractive;
+        public final boolean displayPowerControlAvailable;
+        public final String detail;
+
+        public PowerStatus(
+                boolean screenInteractive,
+                boolean displayPowerControlAvailable,
+                String detail) {
+            this.screenInteractive = screenInteractive;
+            this.displayPowerControlAvailable = displayPowerControlAvailable;
+            this.detail = detail;
+        }
+    }
+
+    public static RotationStatus probeRotation(int fallbackCurrentRot) {
+        int accelRot = readSystemSettingInt("accelerometer_rotation", -1);
+        int userRot = readSystemSettingInt("user_rotation", -1);
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            if (wms == null) {
+                return new RotationStatus(
+                        false, fallbackCurrentRot, accelRot, userRot, "WindowManagerService is null");
+            }
+            Class<?> wmsClass = wms.getClass();
+            int curRot = fallbackCurrentRot;
+            try {
+                Method getRot = wmsClass.getMethod("getDefaultDisplayRotation");
+                curRot = ((Number) getRot.invoke(wms)).intValue();
+            } catch (Throwable ignored) {
+            }
+
+            // Verify freezeRotation / thawRotation exist (Android 11-16 signature check).
+            String methodFound = null;
+            try {
+                wmsClass.getMethod("freezeRotation", int.class, String.class);
+                methodFound = "IWindowManager.freezeRotation(int, String)";
+            } catch (NoSuchMethodException e1) {
+                wmsClass.getMethod("freezeRotation", int.class);
+                methodFound = "IWindowManager.freezeRotation(int)";
+            }
+            return new RotationStatus(true, curRot, accelRot, userRot, methodFound + " available");
+        } catch (Throwable t) {
+            return new RotationStatus(
+                    false,
+                    fallbackCurrentRot,
+                    accelRot,
+                    userRot,
+                    DisplayCapture.unwrapMessage(t));
+        }
+    }
+
+    public static PowerStatus probePower() {
+        boolean interactive = true;
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder b = (IBinder) sm.getDeclaredMethod("getService", String.class)
+                    .invoke(null, "power");
+            if (b != null) {
+                Class<?> stub = Class.forName("android.os.IPowerManager$Stub");
+                Object pm = stub.getDeclaredMethod("asInterface", IBinder.class).invoke(null, b);
+                Method isInteractive = pm.getClass().getMethod("isInteractive");
+                interactive = Boolean.TRUE.equals(isInteractive.invoke(pm));
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            sc.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
+            String tokenSource = verifyPhysicalDisplayTokenApi(sc);
+            if (tokenSource != null) {
+                return new PowerStatus(
+                        interactive,
+                        true,
+                        tokenSource + " + SurfaceControl.setDisplayPowerMode ready");
+            }
+            return new PowerStatus(
+                    interactive,
+                    false,
+                    "setDisplayPowerMode found, but physical display token API unavailable");
+        } catch (Throwable t) {
+            return new PowerStatus(interactive, false, DisplayCapture.unwrapMessage(t));
+        }
+    }
+
+    /**
+     * Verifies physical display token lookup availability without eagerly linking
+     * `libandroid_servers.so` during short-lived `--probe` runs (avoiding `system_server`
+     * global C++ `atexit` destructor races in Bionic on Android 15/16).
+     */
+    private static String verifyPhysicalDisplayTokenApi(Class<?> sc) throws Exception {
+        if (Build.VERSION.SDK_INT < 34) {
+            try {
+                Method getInternal = sc.getDeclaredMethod("getInternalDisplayToken");
+                Object tok = getInternal.invoke(null);
+                if (tok != null) {
+                    return "SurfaceControl.getInternalDisplayToken";
+                }
+            } catch (NoSuchMethodException e) {
+                Method getIds = sc.getDeclaredMethod("getPhysicalDisplayIds");
+                long[] ids = (long[]) getIds.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    Method getTok = sc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+                    if (getTok.invoke(null, ids[0]) != null) {
+                        return "SurfaceControl.getPhysicalDisplayToken";
+                    }
+                }
+            }
+        }
+
+        // Android 14-16+ path: verify DisplayControl class & methods inside services.jar + native lib file.
+        File servicesJar = new File("/system/framework/services.jar");
+        File nativeLib64 = new File("/system/lib64/libandroid_servers.so");
+        File nativeLib32 = new File("/system/lib/libandroid_servers.so");
+        if (!servicesJar.canRead() || (!nativeLib64.canRead() && !nativeLib32.canRead())) {
+            return null;
+        }
+        String libDir = nativeLib64.canRead() ? "/system/lib64" : "/system/lib";
+
+        Class<?> clf = Class.forName("com.android.internal.os.ClassLoaderFactory");
+        Method createCl = clf.getDeclaredMethod(
+                "createClassLoader",
+                String.class,
+                String.class,
+                String.class,
+                ClassLoader.class,
+                int.class,
+                boolean.class,
+                String.class);
+        ClassLoader cl = (ClassLoader) createCl.invoke(
+                null,
+                servicesJar.getPath(),
+                libDir,
+                null,
+                ClassLoader.getSystemClassLoader(),
+                0,
+                true,
+                null);
+        Class<?> dc = cl.loadClass("com.android.server.display.DisplayControl");
+        dc.getDeclaredMethod("getPhysicalDisplayIds");
+        dc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+        return "DisplayControl(services.jar)";
+    }
+
+    private static int readSystemSettingInt(String key, int def) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/settings", "get", "system", key).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line = br.readLine();
+                p.waitFor();
+                if (line != null) {
+                    return Integer.parseInt(line.trim());
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (p != null) {
+                p.destroy();
+            }
+        }
+        return def;
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "rdps-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+md4.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+toml.workspace = true
