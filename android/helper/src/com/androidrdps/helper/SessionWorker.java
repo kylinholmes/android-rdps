@@ -675,9 +675,11 @@ public final class SessionWorker {
                 Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
                 applyIgnoreOrientationRequest(wms, false);
                 applyFixedToUserRotation(wms, FIXED_TO_USER_ROTATION_DEFAULT);
-                if (initialRotationFrozen) {
-                    applyFreezeRotation(wms, initialRotation);
-                } else {
+                // Always restore `user_rotation` back to `initialRotation` before thawing,
+                // because `thawDisplayRotation` leaves the last locked `user_rotation` (e.g. 90 deg)
+                // in Settings.System, which would cause subsequent apps to open in landscape!
+                applyFreezeRotation(wms, initialRotation);
+                if (!initialRotationFrozen) {
                     applyThawRotation(wms);
                 }
             } catch (Throwable ignored) {
