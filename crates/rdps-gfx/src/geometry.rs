@@ -107,6 +107,81 @@ pub fn compute_viewport(
     })
 }
 
+/// Computes the exact 1px-precision aspect-fitted projection rectangle that Android's
+/// `LogicalDisplay.configureDisplayLocked` / `SurfaceFlinger` uses when mirroring a
+/// `(logical_w, logical_h)` display onto a `(surface_w, surface_h)` `VirtualDisplay` surface.
+pub fn compute_surfaceflinger_projection(
+    surface_w: u32,
+    surface_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> ViewportLayout {
+    let sw = surface_w.max(1);
+    let sh = surface_h.max(1);
+    let lw = logical_w.max(1);
+    let lh = logical_h.max(1);
+
+    let (proj_w, proj_h) = if (sw as u64) * (lh as u64) < (sh as u64) * (lw as u64) {
+        let h = (((sw as u64) * (lh as u64)) / (lw as u64)).max(1) as u32;
+        (sw, h.min(sh))
+    } else {
+        let w = (((sh as u64) * (lw as u64)) / (lh as u64)).max(1) as u32;
+        (w.min(sw), sh)
+    };
+
+    ViewportLayout {
+        desktop_w: sw,
+        desktop_h: sh,
+        video_w: proj_w,
+        video_h: proj_h,
+        origin_x: (sw - proj_w) / 2,
+        origin_y: (sh - proj_h) / 2,
+    }
+}
+
+/// Scales a requested desktop canvas `(req_w, req_h)` (preserving its aspect ratio) so that
+/// both dimensions are macroblock-aligned (`lcm(align, 16)`), `<= max_edge`, and within the
+/// H.264 encoder's macroblock budget `<= max_macroblocks`.
+pub fn fit_aligned_canvas(
+    req_w: u32,
+    req_h: u32,
+    max_edge: u32,
+    max_macroblocks: u32,
+    encoder_align_w: u32,
+    encoder_align_h: u32,
+) -> (u32, u32) {
+    let align_w = lcm_u32(encoder_align_w.max(1), 16);
+    let align_h = lcm_u32(encoder_align_h.max(1), 16);
+    let max_edge = max_edge.max(256);
+    let max_px = (max_macroblocks.max(256) as u64) * 256;
+
+    let mut w = req_w.max(256) as f64;
+    let mut h = req_h.max(256) as f64;
+
+    let edge_scale = ((max_edge as f64) / w).min((max_edge as f64) / h).min(1.0);
+    w *= edge_scale;
+    h *= edge_scale;
+
+    let area = w * h;
+    if area > (max_px as f64) {
+        let area_scale = ((max_px as f64) / area).sqrt();
+        w *= area_scale;
+        h *= area_scale;
+    }
+
+    let mut aw = (((w as u32) / align_w) * align_w).max(align_w.max(256));
+    let mut ah = (((h as u32) / align_h) * align_h).max(align_h.max(256));
+
+    while ((aw / 16) * (ah / 16)) > max_macroblocks && aw > 256 && ah > 256 {
+        if aw >= ah {
+            aw = (aw - align_w).max(256);
+        } else {
+            ah = (ah - align_h).max(256);
+        }
+    }
+    (aw, ah)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,7 @@ param(
     [string]$Username = "android",
     [string]$Password = "EmuRdpPass#2026",
     [ValidateSet("client", "device")]
-    [string]$CanvasMode = "client",
+    [string]$CanvasMode = "device",
     [switch]$ShowEmulatorWindow,
     [switch]$LaunchMstsc
 )
@@ -77,23 +77,35 @@ Start-Sleep -Seconds 2
 & $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --daemon --config /data/adb/rdpsd/rdpsd.toml"
 & $adb -s $serial forward "tcp:$HostRdpPort" "tcp:3389" | Out-Null
 
+$rdpFile = Join-Path $repoRoot "build\android-rdps.rdp"
+@"
+full address:s:127.0.0.1:$HostRdpPort
+username:s:$Username
+keyboardhook:i:2
+smart sizing:i:1
+desktopwidth:i:1280
+desktopheight:i:720
+screen mode id:i:1
+"@ | Set-Content -Path $rdpFile -Encoding ASCII
+
 Write-Host ""
 Write-Host "============================================================="
 Write-Host " rdpsd (Mode 1: GPU -> Surface -> MediaCodec H.264 -> RDPGFX)"
 Write-Host "============================================================="
 Write-Host " RDP Endpoint : 127.0.0.1:$HostRdpPort"
+Write-Host " RDP Profile  : $rdpFile (keyboardhook:i:2 -> Win/Alt forwarded even windowed)"
 Write-Host " Username     : $Username"
 Write-Host " Password     : $Password"
-Write-Host " Canvas Mode  : $CanvasMode (client = centered in client desktop; device = tight device window)"
-Write-Host " Shortcuts    : Esc / MouseBack = Back"
-Write-Host "                Win / Ctrl+Alt+H = Home"
-Write-Host "                Menu / Ctrl+Alt+Tab = Recents"
-Write-Host "                Ctrl+Alt+Shift+R = Rotate Portrait/Landscape"
+Write-Host " Canvas Mode  : $CanvasMode (client = fit client window; device = tight device window)"
+Write-Host " Shortcuts    : Esc / Alt+Left / F1 / MouseBack = Back"
+Write-Host "                Win / Ctrl+Alt+H / Alt+Home / F2 = Home"
+Write-Host "                Menu / Ctrl+Alt+Tab / Alt+Up / F3 = Recents"
+Write-Host "                Ctrl+Alt+Shift+R / F4 = Rotate Portrait/Landscape"
 Write-Host "============================================================="
 Write-Host "Press Enter in this terminal when finished to stop emulator..."
 
 if ($LaunchMstsc) {
-    Start-Process "mstsc.exe" -ArgumentList "/v:127.0.0.1:$HostRdpPort"
+    Start-Process "mstsc.exe" -ArgumentList "`"$rdpFile`""
 }
 
 try {

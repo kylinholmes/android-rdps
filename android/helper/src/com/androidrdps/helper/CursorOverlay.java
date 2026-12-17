@@ -6,6 +6,7 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.os.Binder;
+import android.os.IBinder;
 import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
@@ -96,8 +97,8 @@ public final class CursorOverlay implements AutoCloseable {
                 hasDrawnOnce = true;
             }
 
-            int posX = x - hotspotPx;
-            int posY = y - hotspotPx;
+            int posX = x + 2;
+            int posY = y + 2;
             if (posX != lastX || posY != lastY || !currentlyVisible) {
                 try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
                     tx.setPosition(cursorSc, posX, posY);
@@ -118,11 +119,13 @@ public final class CursorOverlay implements AutoCloseable {
     private boolean initSurfaceControlLocked() {
         try {
             float dpScale = Math.max(1.0f, densityDpi / 160.0f);
-            this.hotspotPx = Math.max(8, Math.round(10.0f * dpScale));
-            this.boxSizePx = Math.max(44, Math.round(38.0f * dpScale));
+            // Draw the arrow tip at (1, 1) and position the SurfaceControl at (x + 2, y + 2)
+            // so pixel (x, y) is strictly outside rdpsd-cursor's bounding frame. Combined with
+            // IAccessibilityManager overlay attachment, setTrustedOverlay(true), and alpha=0.78f,
+            // Android 12-16 InputDispatcher never drops touches as "untrusted occlusion".
+            this.hotspotPx = 1;
+            this.boxSizePx = Math.max(44, Math.round(30.0f * dpScale));
             initPaintsLocked(dpScale);
-
-            SurfaceControl parent = tryAcquireShellRootParent();
 
             SurfaceControl.Builder builder = new SurfaceControl.Builder()
                     .setName("rdpsd-cursor")
@@ -130,13 +133,30 @@ public final class CursorOverlay implements AutoCloseable {
                     .setFormat(PixelFormat.RGBA_8888)
                     .setOpaque(false)
                     .setHidden(true);
-            if (parent != null) {
-                builder.setParent(parent);
-            }
+
+            // Tier 1 (Android 13-16+): attachAccessibilityOverlayToDisplay puts cursorSc in
+            // Leaf:36:36 (highest DisplayArea above StatusBar, NotificationShade, & Taskbar)
+            // and marks it trusted in WMS without requiring an AccessibilityService connection.
             SurfaceControl sc = builder.build();
+            SurfaceControl parent = null;
+            boolean attachedToA11y = tryAttachAccessibilityOverlay(sc);
+
+            if (!attachedToA11y) {
+                parent = tryAcquireShellRootParent();
+                if (parent != null) {
+                    try (SurfaceControl.Transaction reparentTx = new SurfaceControl.Transaction()) {
+                        reparentTx.reparent(sc, parent);
+                        reparentTx.apply();
+                    }
+                }
+            }
 
             try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
-                if (parent != null) {
+                trySetTrustedOverlay(tx, sc);
+                tx.setAlpha(sc, 0.78f);
+                if (attachedToA11y) {
+                    tx.setLayer(sc, Integer.MAX_VALUE - 1);
+                } else if (parent != null) {
                     tx.setVisibility(parent, true);
                     tx.setLayer(sc, Integer.MAX_VALUE - 1);
                 } else {
@@ -158,6 +178,38 @@ public final class CursorOverlay implements AutoCloseable {
             System.err.println("rdps-helper cursor init failed: " + DisplayCapture.unwrapMessage(t));
             releaseLocked();
             return false;
+        }
+    }
+
+    private static boolean tryAttachAccessibilityOverlay(SurfaceControl sc) {
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smClass.getDeclaredMethod("getService", String.class)
+                    .invoke(null, "accessibility");
+            if (binder == null) {
+                return false;
+            }
+            Class<?> stubClass = Class.forName("android.view.accessibility.IAccessibilityManager$Stub");
+            Object iam = stubClass.getDeclaredMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (iam == null) {
+                return false;
+            }
+            Method attach = iam.getClass().getMethod(
+                    "attachAccessibilityOverlayToDisplay", int.class, SurfaceControl.class);
+            attach.invoke(iam, Display.DEFAULT_DISPLAY, sc);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void trySetTrustedOverlay(SurfaceControl.Transaction tx, SurfaceControl sc) {
+        try {
+            Method m = SurfaceControl.Transaction.class.getDeclaredMethod(
+                    "setTrustedOverlay", SurfaceControl.class, boolean.class);
+            m.setAccessible(true);
+            m.invoke(tx, sc, true);
+        } catch (Throwable ignored) {
         }
     }
 

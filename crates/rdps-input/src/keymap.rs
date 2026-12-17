@@ -261,10 +261,10 @@ pub struct ShortcutBindings {
 impl Default for ShortcutBindings {
     fn default() -> Self {
         Self {
-            back: HotkeySet::parse("Esc").unwrap(),
-            home: HotkeySet::parse("Win|Ctrl+Alt+H").unwrap(),
-            recents: HotkeySet::parse("Menu|Ctrl+Alt+Tab").unwrap(),
-            rotate: HotkeySet::parse("Ctrl+Alt+Shift+R").unwrap(),
+            back: HotkeySet::parse("Esc|Alt+Left|F1").unwrap(),
+            home: HotkeySet::parse("Win|Ctrl+Alt+H|Alt+Home|F2").unwrap(),
+            recents: HotkeySet::parse("Menu|Ctrl+Alt+Tab|Alt+Up|F3").unwrap(),
+            rotate: HotkeySet::parse("Ctrl+Alt+Shift+R|F4").unwrap(),
         }
     }
 }

@@ -56,6 +56,7 @@ public final class SessionWorker {
     private int activeSecondaryButtons = 0;
     private long secondaryDownTime = 0L;
     private boolean hovering = false;
+    private final long[] keyDownTimes = new long[320];
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
     private int initialRotation = 0;
@@ -359,8 +360,17 @@ public final class SessionWorker {
                 int meta = extractJsonInt(json, "meta", 0);
                 if (keycode > 0) {
                     long now = SystemClock.uptimeMillis();
+                    long downTime = now;
+                    if (keycode < keyDownTimes.length) {
+                        if (down) {
+                            keyDownTimes[keycode] = now;
+                        } else if (keyDownTimes[keycode] > 0L) {
+                            downTime = keyDownTimes[keycode];
+                            keyDownTimes[keycode] = 0L;
+                        }
+                    }
                     KeyEvent ev = new KeyEvent(
-                            now,
+                            downTime,
                             now,
                             down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
                             keycode,
@@ -368,7 +378,7 @@ public final class SessionWorker {
                             meta,
                             KeyCharacterMap.VIRTUAL_KEYBOARD,
                             0,
-                            0,
+                            KeyEvent.FLAG_FROM_SYSTEM,
                             InputDevice.SOURCE_KEYBOARD);
                     inputBridge.inject(ev);
                 }

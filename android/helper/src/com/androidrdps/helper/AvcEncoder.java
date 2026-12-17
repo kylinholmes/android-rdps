@@ -165,21 +165,25 @@ public final class AvcEncoder {
             throw new IllegalStateException("no eligible Surface-input video/avc encoder available");
         }
 
+        int[] hwTiers = new int[]{0, 1, 2};
+        int[] swTiers = new int[]{2, 1, 0};
         String[] tierNames = new String[]{"tier1_lowlatency_cbr", "tier2_standard_cbr", "tier3_standard_vbr"};
         StringBuilder errors = new StringBuilder();
 
         for (CodecSummary candidate : candidates) {
-            for (int tier = 0; tier < tierNames.length; tier++) {
+            int[] tierOrder = candidate.hardware ? hwTiers : swTiers;
+            for (int tier : tierOrder) {
                 MediaCodec codec = null;
                 Surface inputSurface = null;
                 DisplayCapture.CaptureHandle capture = null;
                 try {
                     codec = MediaCodec.createByCodecName(candidate.name);
+                    int clampedBitrate = clampBitrateForCodec(codec, Math.max(200_000, bitrateBps));
                     MediaFormat fmt = buildFormat(
                             width,
                             height,
                             Math.max(1, Math.min(120, fps)),
-                            Math.max(200_000, bitrateBps),
+                            clampedBitrate,
                             Math.max(1, iFrameIntervalSec),
                             tier);
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -417,6 +421,18 @@ public final class AvcEncoder {
         res.ok = false;
         res.detail = errors.toString();
         return res;
+    }
+
+    private static int clampBitrateForCodec(MediaCodec codec, int requestedBps) {
+        try {
+            MediaCodecInfo.CodecCapabilities caps = codec.getCodecInfo().getCapabilitiesForType(MIME_AVC);
+            MediaCodecInfo.VideoCapabilities vc = caps != null ? caps.getVideoCapabilities() : null;
+            if (vc != null && vc.getBitrateRange() != null) {
+                return vc.getBitrateRange().clamp(requestedBps);
+            }
+        } catch (Throwable ignored) {
+        }
+        return requestedBps;
     }
 
     private static MediaFormat buildFormat(int w, int h, int fps, int bitrate, int iFrameIntervalSec, int tier) {

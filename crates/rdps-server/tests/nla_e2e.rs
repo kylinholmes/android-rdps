@@ -736,8 +736,9 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             .unwrap();
         }
 
-        // Verify initial portrait V10.7 negotiation + disjoint non-overlapping black pillarbox
-        // surfaces at (0, 0) & (800, 0) + directly output-mapped 320x720 video surface at (480, 0).
+        // Verify unified single-surface (0, 0) EGFX V10.7 topology matching `DemandActivePdu`
+        // (`1280x720`): SurfaceFlinger composites Display 0 centered inside `(1280, 720)` on GPU
+        // so Windows `mstsc.exe` DXVA `OPWindowClass` and `IHWindowClass` align 1:1.
         {
             let st = spy.lock().unwrap();
             assert!(
@@ -753,25 +754,15 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             assert!(
                 st.surfaces_created
                     .iter()
-                    .any(|&(_, w, h)| (w, h) == (480, 720)),
-                "expected 480x720 black pillarbox margin surfaces, got {:?}",
+                    .any(|&(_, w, h)| (w, h) == (1280, 720)),
+                "expected unified 1280x720 AVC420 surface, got {:?}",
                 st.surfaces_created
             );
             assert!(
-                st.surfaces_created
-                    .iter()
-                    .any(|&(_, w, h)| (w, h) == (320, 720)),
-                "expected 16px-aligned portrait video surface 320x720, got {:?}",
-                st.surfaces_created
-            );
-            assert!(
-                st.surfaces_mapped
-                    .iter()
-                    .any(|&(_, x, y)| (x, y) == (480, 0)),
-                "expected video surface directly mapped to output at (480, 0) for DXVA rendering, got {:?}",
+                st.surfaces_mapped.iter().any(|&(_, x, y)| (x, y) == (0, 0)),
+                "expected video surface directly mapped to output at (0, 0) for DXVA rendering, got {:?}",
                 st.surfaces_mapped
             );
-            assert!(st.solid_fills >= 2, "expected black margin SolidFills");
             assert!(
                 st.surface_blits.is_empty(),
                 "must NOT use offscreen 2D SurfaceToSurface copy on DXVA AVC420 surface"
@@ -800,14 +791,7 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         while tokio::time::Instant::now() < rot_deadline {
             {
                 let st = spy.lock().unwrap();
-                let saw_landscape_mapped = st
-                    .surfaces_mapped
-                    .iter()
-                    .any(|&(_, x, y)| (x, y) == (0, 72));
-                if saw_landscape_mapped
-                    && st.idr_packets_received >= 2
-                    && st.avc_packets_received >= 5
-                {
+                if st.idr_packets_received >= 2 && st.avc_packets_received >= 5 {
                     break;
                 }
             }
@@ -830,22 +814,8 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         {
             let st = spy.lock().unwrap();
             assert!(
-                st.surfaces_created
-                    .iter()
-                    .any(|&(_, w, h)| (w, h) == (1280, 576)),
-                "expected seamless landscape 1280x576 video surface recreation, got {:?}",
-                st.surfaces_created
-            );
-            assert!(
-                st.surfaces_mapped
-                    .iter()
-                    .any(|&(_, x, y)| (x, y) == (0, 72)),
-                "expected landscape video surface directly mapped at (0, 72), got {:?}",
-                st.surfaces_mapped
-            );
-            assert!(
                 st.idr_packets_received >= 2,
-                "expected fresh SPS+PPS+IDR after rotation, got {:?}",
+                "expected fresh SPS+PPS+IDR after rotation inside existing 1280x720 canvas, got {:?}",
                 *st
             );
             assert_eq!(
@@ -945,14 +915,14 @@ async fn e2e_device_canvas_mode_tight_window_and_resize_on_rotation() {
             .unwrap();
         }
 
-        // In `canvas_mode = "device"`, EGFX ResetGraphics MUST size the desktop tightly to 320x720
-        // (single 1:1 surface at (0, 0) with zero black-bar blits).
+        // In `canvas_mode = "device"`, EGFX ResetGraphics MUST size the desktop tightly to 864x1920
+        // (for 1080x2400 on a 1280x720 client -> 16px-aligned 0.450 ratio, single 1:1 surface at (0, 0)).
         {
             let st = spy.lock().unwrap();
-            assert_eq!(st.resets.first().copied(), Some((320, 720)));
+            assert_eq!(st.resets.first().copied(), Some((864, 1920)));
             assert_eq!(
                 st.surfaces_created.first().map(|s| (s.1, s.2)),
-                Some((320, 720))
+                Some((864, 1920))
             );
             assert!(
                 st.surface_blits.is_empty(),
@@ -960,7 +930,7 @@ async fn e2e_device_canvas_mode_tight_window_and_resize_on_rotation() {
             );
         }
 
-        // Rotate to landscape -> ResetGraphics MUST resize desktop output to 1280x576!
+        // Rotate to landscape -> ResetGraphics MUST resize desktop output to 1920x864!
         let rotate_events = vec![
             FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1D),
             FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38),
@@ -978,7 +948,7 @@ async fn e2e_device_canvas_mode_tight_window_and_resize_on_rotation() {
         while tokio::time::Instant::now() < rot_deadline {
             {
                 let st = spy.lock().unwrap();
-                if st.resets.contains(&(1280, 576)) && st.idr_packets_received >= 2 {
+                if st.resets.contains(&(1920, 864)) && st.idr_packets_received >= 2 {
                     break;
                 }
             }
@@ -1000,7 +970,7 @@ async fn e2e_device_canvas_mode_tight_window_and_resize_on_rotation() {
 
         {
             let st = spy.lock().unwrap();
-            assert!(st.resets.contains(&(1280, 576)));
+            assert!(st.resets.contains(&(1920, 864)));
             assert_eq!(st.broken_gop_frames, 0);
         }
 

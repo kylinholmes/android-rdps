@@ -337,6 +337,7 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
             cfg.bind_addr.clone(),
             cfg.port,
             cfg.single_client_policy,
+            cfg.canvas_mode,
             cfg.tls_cert.clone(),
             cfg.tls_key.clone(),
         );
@@ -369,6 +370,7 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
                                             new_cfg.bind_addr.clone(),
                                             new_cfg.port,
                                             new_cfg.single_client_policy,
+                                            new_cfg.canvas_mode,
                                             new_cfg.tls_cert.clone(),
                                             new_cfg.tls_key.clone(),
                                         );

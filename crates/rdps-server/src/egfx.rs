@@ -4,16 +4,14 @@ use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{
     Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags,
     CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
-    CapabilitySet, Color,
+    CapabilitySet,
 };
 use ironrdp_egfx::server::{FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer};
-use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent,
     ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
-use rdps_gfx::ViewportLayout;
 use tokio::sync::{mpsc, watch};
 
 /// Shared per-connection signaling between `GraphicsPipelineHandler` (driven by DVC input)
@@ -212,123 +210,42 @@ pub fn capability_set_supports_avc420(cap: &CapabilitySet) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EgfxSurfaceTopology {
-    /// Directly mapped `(video_w, video_h)` output surface at `(origin_x, origin_y)` so Windows
-    /// `mstsc.exe` renders `WireToSurface1(AVC420)` straight onto its DXVA DirectComposition
-    /// video visual, while any surrounding letterbox/pillarbox margins are tiled by disjoint
-    /// black-filled output surfaces.
+    /// Full-desktop `(surface_w, surface_h)` output surface mapped directly at `(0, 0)` matching
+    /// `DemandActivePdu` and `ResetGraphics` 1:1 so Windows 10/11 `mstsc.exe` aligns `IHWindowClass`
+    /// (mouse input coordinates) and `OPWindowClass` (DXVA `AVC420` hardware video swapchain)
+    /// identically at every window size and Smart-Sizing setting.
     pub video_surface_id: u16,
-    pub origin_x: u16,
-    pub origin_y: u16,
     pub video_w: u16,
     pub video_h: u16,
 }
 
-fn create_black_margin_surface(
-    gfx: &mut GraphicsPipelineServer,
-    origin_x: u32,
-    origin_y: u32,
-    width: u16,
-    height: u16,
-) -> Option<u16> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let sid = gfx.create_surface(width, height)?;
-    if !gfx.map_surface_to_output(sid, origin_x, origin_y) {
-        return None;
-    }
-    if let Err(err) = gfx.try_send_solid_fill(
-        sid,
-        Color {
-            b: 0,
-            g: 0,
-            r: 0,
-            xa: 0,
-        },
-        vec![ExclusiveRectangle {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        }],
-        0,
-    ) {
-        tracing::warn!(surface_id = sid, %err, "failed to submit SolidFill for black margin surface");
-    }
-    Some(sid)
-}
-
-/// Resets the `(desktop_w, desktop_h)` EGFX monitor output buffer, tiles any letterbox/pillarbox
-/// margins with disjoint non-overlapping black surfaces (preventing single-surface SwapChain
-/// stretching in `mstsc.exe`), and maps the 16px-aligned `video_surface_id` directly at
-/// `(origin_x, origin_y)` for direct DXVA `AVC420` hardware rendering.
+/// Resets the `(surface_w, surface_h)` EGFX monitor output buffer and maps a single 1:1
+/// `(surface_w, surface_h)` DXVA `AVC420` surface at `(0, 0)`. Any pillarbox/letterbox margins
+/// in `CanvasMode::Client` are composited zero-copy on Android's GPU by SurfaceFlinger's
+/// `VirtualDisplay` projection so `DemandActive == ResetGraphics == CreateSurface` always holds.
 pub fn configure_egfx_viewport_surface(
     gfx_handle: &GfxServerHandle,
     hub: &EgfxSignalHub,
-    vp: ViewportLayout,
+    surface_w: u16,
+    surface_h: u16,
 ) -> Option<EgfxSurfaceTopology> {
     let mut gfx = gfx_handle.lock().unwrap();
     if !gfx.is_ready() || !gfx.supports_avc420() {
         return None;
     }
 
-    let desktop_w = vp.desktop_w as u16;
-    let desktop_h = vp.desktop_h as u16;
-    let video_w = vp.video_w as u16;
-    let video_h = vp.video_h as u16;
-    let ox = (vp.origin_x as u16).min(desktop_w.saturating_sub(video_w));
-    let oy = (vp.origin_y as u16).min(desktop_h.saturating_sub(video_h));
+    gfx.resize(surface_w, surface_h);
 
-    // `resize` deletes prior surfaces, clears pending unacked frame state, and queues
-    // `ResetGraphics(desktop_w, desktop_h)`.
-    gfx.resize(desktop_w, desktop_h);
-
-    // Tile disjoint, non-overlapping black margin surfaces around `[ox, ox + video_w) x [oy, oy + video_h)`.
-    // 1. Left full-height margin: `[0, ox) x [0, desktop_h)`
-    if ox > 0 {
-        let _ = create_black_margin_surface(&mut gfx, 0, 0, ox, desktop_h);
-    }
-    // 2. Right full-height margin: `[ox + video_w, desktop_w) x [0, desktop_h)`
-    let right_x = ox.saturating_add(video_w);
-    if right_x < desktop_w {
-        let _ = create_black_margin_surface(
-            &mut gfx,
-            u32::from(right_x),
-            0,
-            desktop_w - right_x,
-            desktop_h,
-        );
-    }
-    // 3. Top center margin: `[ox, ox + video_w) x [0, oy)`
-    if oy > 0 {
-        let _ = create_black_margin_surface(&mut gfx, u32::from(ox), 0, video_w, oy);
-    }
-    // 4. Bottom center margin: `[ox, ox + video_w) x [oy + video_h, desktop_h)`
-    let bottom_y = oy.saturating_add(video_h);
-    if bottom_y < desktop_h {
-        let _ = create_black_margin_surface(
-            &mut gfx,
-            u32::from(ox),
-            u32::from(bottom_y),
-            video_w,
-            desktop_h - bottom_y,
-        );
-    }
-
-    // 5. Center H.264 video surface mapped directly to output so `mstsc.exe` DXVA video swapchain
-    //    presents it directly without losing frames to offscreen 2D `SurfaceToSurface` copies!
-    let video_surface_id = gfx.create_surface(video_w, video_h)?;
-    if !gfx.map_surface_to_output(video_surface_id, u32::from(ox), u32::from(oy)) {
+    let video_surface_id = gfx.create_surface(surface_w, surface_h)?;
+    if !gfx.map_surface_to_output(video_surface_id, 0, 0) {
         return None;
     }
 
     let _ = hub.flush_gfx_output(&mut gfx);
     Some(EgfxSurfaceTopology {
         video_surface_id,
-        origin_x: ox,
-        origin_y: oy,
-        video_w,
-        video_h,
+        video_w: surface_w,
+        video_h: surface_h,
     })
 }
 
@@ -341,7 +258,7 @@ pub fn submit_egfx_avc420_au(
     annex_b_au: &[u8],
     timestamp_ms: u32,
 ) -> Result<u32, FrameSubmissionError> {
-    let region = Avc420Region::full_frame(topo.video_w, topo.video_h, 22);
+    let region = Avc420Region::full_frame(topo.video_w, topo.video_h, 16);
     let mut gfx = gfx_handle.lock().unwrap();
     let frame_id = gfx.try_send_avc420_frame(
         topo.video_surface_id,

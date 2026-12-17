@@ -17,7 +17,10 @@ use ironrdp_server::{
     ServerErrorExt as _, ServerResult,
 };
 use rdps_common::{CanvasMode, RdpsConfig, SingleClientPolicy};
-use rdps_gfx::{FrameDecision, GopBackpressureGate, ViewportLayout, compute_viewport};
+use rdps_gfx::{
+    FrameDecision, GopBackpressureGate, ViewportLayout, compute_surfaceflinger_projection,
+    fit_aligned_canvas,
+};
 use rdps_input::{
     ANDROID_KEYCODE_BACK, InterceptedShortcut, ModifierState, PressedKeyTracker, ScancodeKey,
     ShortcutBindings, map_client_pointer, scancode_to_android_keycode,
@@ -142,6 +145,44 @@ pub fn build_rdp_server(
 
     let egfx_hub = EgfxSignalHub::new();
 
+    // Determine initial server-offered desktop size & client-size policy:
+    // - `CanvasMode::Device`: `honor_client_desktop_size = None` so `DemandActivePdu` immediately
+    //   sizes `mstsc.exe`'s outer window, `IHWindowClass`, and `OPWindowClass` tightly to the
+    //   phone's portrait aspect ratio (e.g. `576x1280`, fitting cleanly inside a 1440p desktop
+    //   above the Windows taskbar with zero scrollbars and zero Smart-Sizing blur).
+    // - `CanvasMode::Client`: clamp `honor_client_desktop_size` to `1920x1072` (`8040 <= 8192`
+    //   H.264 Level 4.1 macroblocks, 16px-aligned 16:9) so `DemandActivePdu == ResetGraphics ==
+    //   CreateSurface` holds from frame 0 on both hardware and emulator encoders.
+    let initial_device_size = match &source {
+        SessionSourceConfig::Mock {
+            logical_width,
+            logical_height,
+            ..
+        } => compute_initial_device_desktop(*logical_width, *logical_height, cfg.max_long_edge),
+        SessionSourceConfig::AndroidHelper { .. } => {
+            // Query Display 0 dimensions if running on Android; fallback to 1080x2400 -> 576x1280.
+            compute_initial_device_desktop(1080, 2400, cfg.max_long_edge)
+        }
+    };
+
+    let (initial_desktop_size, honor_client_size) = match cfg.canvas_mode {
+        CanvasMode::Device => (initial_device_size, None),
+        CanvasMode::Client => {
+            let max_w = (cfg.max_long_edge.clamp(256, 4096) / 16 * 16).min(1920) as u16;
+            let max_h = ((max_w as u32 * 9 / 16) / 16 * 16).clamp(256, 1072) as u16;
+            (
+                DesktopSize {
+                    width: 1280.min(max_w),
+                    height: 720.min(max_h),
+                },
+                Some(DesktopSize {
+                    width: max_w,
+                    height: max_h,
+                }),
+            )
+        }
+    };
+
     let mut server = RdpServer::builder()
         .with_addr(bind_addr)
         .with_hybrid(tls.acceptor, tls.pub_key)
@@ -156,13 +197,10 @@ pub fn build_rdp_server(
             layout_tx: Arc::new(layout_tx),
             redraw_tx: Arc::new(redraw_tx),
             client_max_bounds: DesktopSize {
-                width: 1280,
-                height: 720,
+                width: 1920,
+                height: 1280,
             },
-            desktop_size: DesktopSize {
-                width: 1280,
-                height: 720,
-            },
+            desktop_size: initial_desktop_size,
             prepared_bridge: None,
         })
         .with_gfx_factory(Some(Box::new(AndroidGfxFactory::new(
@@ -174,10 +212,7 @@ pub fn build_rdp_server(
         // runs its own `RDPGFX_FRAME_ACKNOWLEDGE_PDU` queue depth (`DEFAULT_MAX_FRAMES_IN_FLIGHT`).
         .with_egfx_core_frame_ack_limit(false)
         .with_connection_policy(policy)
-        .with_honor_client_desktop_size(Some(DesktopSize {
-            width: 4096,
-            height: 4096,
-        }))
+        .with_honor_client_desktop_size(honor_client_size)
         .with_connection_handler(Some(Box::new(GuardConnectionHandler {
             guard,
             last_peer_ip: None,
@@ -458,31 +493,39 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let adopted = match canvas_mode {
             CanvasMode::Client => {
                 self.prepared_bridge = None;
-                clamped_client
+                let (aw, ah) = fit_aligned_canvas(
+                    clamped_client.width as u32,
+                    clamped_client.height as u32,
+                    max_long_edge.min(1920),
+                    8192,
+                    16,
+                    16,
+                );
+                DesktopSize {
+                    width: aw as u16,
+                    height: ah as u16,
+                }
             }
             CanvasMode::Device => {
-                // `request_initial_size` executes strictly post-NLA, so we can query Display 0's
-                // current logical dimensions & alignment and retain the bridge for `updates()`.
+                // `request_initial_size` executes strictly post-NLA. Query Display 0's live
+                // orientation & alignment and compute the tight device desktop size.
                 match SessionBridge::start(&self.source).await {
                     Ok(bridge) => {
-                        let fitted = compute_safe_viewport(
+                        let target = compute_device_desktop_for_client(
                             clamped_client,
                             bridge.initial_display,
                             max_long_edge,
                         );
                         self.prepared_bridge = Some(bridge);
-                        DesktopSize {
-                            width: (fitted.video_w as u16).clamp(256, 4096),
-                            height: (fitted.video_h as u16).clamp(256, 4096),
-                        }
+                        target
                     }
                     Err(err) => {
                         tracing::warn!(
                             %err,
-                            "pre-sizing session bridge failed; falling back to client desktop bounds"
+                            "pre-sizing session bridge failed; keeping initial device desktop size"
                         );
                         self.prepared_bridge = None;
-                        clamped_client
+                        self.desktop_size
                     }
                 }
             }
@@ -571,7 +614,16 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         };
 
         let disp = bridge.initial_display;
-        let vp = compute_safe_viewport(self.desktop_size, disp, max_long_edge);
+        let surface_w = self.desktop_size.width as u32;
+        let surface_h = self.desktop_size.height as u32;
+        // SurfaceFlinger composites Display 0 centered inside `(surface_w, surface_h)` on GPU;
+        // `input_vp` tracks that exact 1px projection rectangle for 1:1 pointer mapping!
+        let input_vp = compute_surfaceflinger_projection(
+            surface_w,
+            surface_h,
+            disp.logical_width,
+            disp.logical_height,
+        );
         let client_advertised_egfx = ctx.gfx_handle.is_some();
 
         tracing::info!(
@@ -584,12 +636,12 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             logical_w = disp.logical_width,
             logical_h = disp.logical_height,
             rotation = disp.rotation,
-            canvas_w = vp.desktop_w,
-            canvas_h = vp.desktop_h,
-            video_w = vp.video_w,
-            video_h = vp.video_h,
-            origin_x = vp.origin_x,
-            origin_y = vp.origin_y,
+            surface_w,
+            surface_h,
+            proj_w = input_vp.video_w,
+            proj_h = input_vp.video_h,
+            proj_ox = input_vp.origin_x,
+            proj_oy = input_vp.origin_y,
             "session bridge started post-NLA"
         );
 
@@ -604,8 +656,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let mode = if let Some(gfx_handle) = ctx.gfx_handle {
             bridge
                 .start_avc(
-                    vp.video_w,
-                    vp.video_h,
+                    surface_w,
+                    surface_h,
                     fps,
                     bitrate_kbps,
                     keyframe_interval_s,
@@ -633,7 +685,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             })
         } else {
             bridge
-                .start_rgba(vp.video_w, vp.video_h, fps.min(30))
+                .start_rgba(surface_w, surface_h, fps.min(30))
                 .await
                 .map_err(|err| {
                     ServerError::reason("failed to start fallback RGBA capture", format!("{err:#}"))
@@ -649,7 +701,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         {
             let mut st = self.shared.lock().unwrap();
             st.clear_session();
-            st.viewport = Some(vp);
+            st.viewport = Some(input_vp);
             st.display_info = Some(disp);
             st.input_tx = Some(bridge.input_sender());
         }
@@ -661,7 +713,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             canvas_mode,
             client_max_bounds: self.client_max_bounds,
             desktop_size: self.desktop_size,
-            viewport: vp,
+            surface_w,
+            surface_h,
             fps,
             bitrate_kbps,
             max_long_edge,
@@ -702,7 +755,8 @@ struct AndroidDisplayUpdates {
     canvas_mode: CanvasMode,
     client_max_bounds: DesktopSize,
     desktop_size: DesktopSize,
-    viewport: ViewportLayout,
+    surface_w: u32,
+    surface_h: u32,
     fps: u32,
     bitrate_kbps: u32,
     max_long_edge: u32,
@@ -724,9 +778,12 @@ impl AndroidDisplayUpdates {
             return;
         };
         let _ = egfx.ready_rx.borrow_and_update();
-        if let Some(topo) =
-            configure_egfx_viewport_surface(&egfx.gfx_handle, &self.egfx_hub, self.viewport)
-        {
+        if let Some(topo) = configure_egfx_viewport_surface(
+            &egfx.gfx_handle,
+            &self.egfx_hub,
+            self.desktop_size.width,
+            self.desktop_size.height,
+        ) {
             egfx.topology = Some(topo);
             egfx.gop_gate.on_reset_or_rotate();
             egfx.expected_seq = None;
@@ -736,15 +793,12 @@ impl AndroidDisplayUpdates {
             }
 
             if let Some(idr) = egfx.cached_idr.clone()
-                && idr.width == self.viewport.video_w
-                && idr.height == self.viewport.video_h
+                && idr.width == self.surface_w
+                && idr.height == self.surface_h
             {
                 dispatch_avc_packet_to_egfx(egfx, &self.egfx_hub, &self.bridge, &idr, false);
                 egfx.expected_seq = Some(idr.seq.wrapping_add(1));
                 if egfx.last_seen_seq != Some(idr.seq) {
-                    // One or more P-frames after `cached_idr` were already skipped before the
-                    // surface was ready (or this is a mid-session client decoder reset); gate
-                    // stale P-frames and request a fresh live keyframe immediately.
                     egfx.gop_gate.on_sequence_gap();
                     self.bridge.request_keyframe();
                 }
@@ -754,9 +808,9 @@ impl AndroidDisplayUpdates {
         }
     }
 
-    fn apply_debounced_client_resize(&mut self, new_desktop: DesktopSize) -> Option<DisplayUpdate> {
-        self.client_max_bounds = new_desktop;
-        if self.canvas_mode != CanvasMode::Client || new_desktop == self.desktop_size {
+    fn apply_debounced_client_resize(&mut self, requested: DesktopSize) -> Option<DisplayUpdate> {
+        self.client_max_bounds = requested;
+        if self.canvas_mode != CanvasMode::Client {
             return None;
         }
 
@@ -766,64 +820,72 @@ impl AndroidDisplayUpdates {
             .unwrap()
             .display_info
             .unwrap_or(self.bridge.initial_display);
-        let old_vp = self.viewport;
-        let new_vp = compute_safe_viewport(new_desktop, cur_disp, self.max_long_edge);
+        let max_edge = if cur_disp.has_hw_avc {
+            self.max_long_edge
+        } else {
+            self.max_long_edge.min(1920)
+        };
+        let max_mbs = if cur_disp.has_hw_avc { 36_864 } else { 8_192 };
+        let (aw, ah) = fit_aligned_canvas(
+            requested.width as u32,
+            requested.height as u32,
+            max_edge,
+            max_mbs,
+            cur_disp.align_w,
+            cur_disp.align_h,
+        );
+        let new_desktop = DesktopSize {
+            width: aw as u16,
+            height: ah as u16,
+        };
+        if new_desktop == self.desktop_size {
+            return None;
+        }
+
         self.desktop_size = new_desktop;
-        self.viewport = new_vp;
+        self.surface_w = aw;
+        self.surface_h = ah;
+        let input_vp = compute_surfaceflinger_projection(
+            aw,
+            ah,
+            cur_disp.logical_width,
+            cur_disp.logical_height,
+        );
         {
             let mut st = self.shared.lock().unwrap();
-            st.viewport = Some(new_vp);
+            st.viewport = Some(input_vp);
         }
 
         tracing::info!(
-            canvas_w = new_vp.desktop_w,
-            canvas_h = new_vp.desktop_h,
-            video_w = new_vp.video_w,
-            video_h = new_vp.video_h,
-            origin_x = new_vp.origin_x,
-            origin_y = new_vp.origin_y,
-            same_video_dims =
-                (new_vp.video_w == old_vp.video_w && new_vp.video_h == old_vp.video_h),
+            surface_w = aw,
+            surface_h = ah,
+            proj_w = input_vp.video_w,
+            proj_h = input_vp.video_h,
+            proj_ox = input_vp.origin_x,
+            proj_oy = input_vp.origin_y,
             "applied settled client window resize (MS-RDPEDISP)"
         );
 
         match &mut self.mode {
             StreamingMode::EgfxAvc420(egfx) => {
-                egfx.gop_gate.on_reset_or_rotate();
+                egfx.cached_idr = None;
                 egfx.expected_seq = None;
-                egfx.topology =
-                    configure_egfx_viewport_surface(&egfx.gfx_handle, &self.egfx_hub, new_vp);
-
-                if new_vp.video_w == old_vp.video_w && new_vp.video_h == old_vp.video_h {
-                    // Video dimensions unchanged (e.g. horizontal pillarbox margin resize):
-                    // skip MediaCodec restart altogether and replay cached IDR + live keyframe!
-                    if let Some(idr) = egfx.cached_idr.clone()
-                        && idr.width == new_vp.video_w
-                        && idr.height == new_vp.video_h
-                    {
-                        dispatch_avc_packet_to_egfx(
-                            egfx,
-                            &self.egfx_hub,
-                            &self.bridge,
-                            &idr,
-                            false,
-                        );
-                        egfx.expected_seq = Some(idr.seq.wrapping_add(1));
-                        egfx.gop_gate.on_sequence_gap();
-                    }
-                    self.bridge.request_keyframe();
-                } else {
-                    egfx.cached_idr = None;
-                    egfx.last_seen_seq = None;
-                    self.bridge.request_avc(
-                        new_vp.video_w,
-                        new_vp.video_h,
-                        self.fps,
-                        self.bitrate_kbps,
-                        self.keyframe_interval_s,
-                        self.allow_sw,
-                    );
-                }
+                egfx.last_seen_seq = None;
+                egfx.gop_gate.on_reset_or_rotate();
+                egfx.topology = configure_egfx_viewport_surface(
+                    &egfx.gfx_handle,
+                    &self.egfx_hub,
+                    new_desktop.width,
+                    new_desktop.height,
+                );
+                self.bridge.request_avc(
+                    aw,
+                    ah,
+                    self.fps,
+                    self.bitrate_kbps,
+                    self.keyframe_interval_s,
+                    self.allow_sw,
+                );
                 Some(DisplayUpdate::GraphicsResize(new_desktop))
             }
             StreamingMode::LegacyRgba => Some(DisplayUpdate::Resize(new_desktop)),
@@ -1028,11 +1090,8 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         "client declined AVC420 EGFX; switching session to fallback RGBA mode"
                     );
                     self.mode = StreamingMode::LegacyRgba;
-                    self.bridge.request_rgba(
-                        self.viewport.video_w,
-                        self.viewport.video_h,
-                        self.fps.min(30),
-                    );
+                    self.bridge
+                        .request_rgba(self.surface_w, self.surface_h, self.fps.min(30));
                     if let Some(black) =
                         make_black_canvas(self.desktop_size.width, self.desktop_size.height)
                     {
@@ -1043,26 +1102,28 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 SelectOutcome::Bridge(Some(SessionEvent::DisplayChanged(new_disp))) => {
                     let mut desktop_resized = None;
                     if self.canvas_mode == CanvasMode::Device {
-                        let fitted = compute_safe_viewport(
+                        let new_desktop = compute_device_desktop_for_client(
                             self.client_max_bounds,
                             new_disp,
                             self.max_long_edge,
                         );
-                        let new_desktop = DesktopSize {
-                            width: (fitted.video_w as u16).clamp(256, 4096),
-                            height: (fitted.video_h as u16).clamp(256, 4096),
-                        };
                         if new_desktop != self.desktop_size {
                             self.desktop_size = new_desktop;
+                            self.surface_w = new_desktop.width as u32;
+                            self.surface_h = new_desktop.height as u32;
                             desktop_resized = Some(new_desktop);
                         }
                     }
 
-                    let vp = compute_safe_viewport(self.desktop_size, new_disp, self.max_long_edge);
-                    self.viewport = vp;
+                    let input_vp = compute_surfaceflinger_projection(
+                        self.surface_w,
+                        self.surface_h,
+                        new_disp.logical_width,
+                        new_disp.logical_height,
+                    );
                     {
                         let mut st = self.shared.lock().unwrap();
-                        st.viewport = Some(vp);
+                        st.viewport = Some(input_vp);
                         st.display_info = Some(new_disp);
                     }
                     tracing::info!(
@@ -1070,44 +1131,52 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         rotation = new_disp.rotation,
                         logical_w = new_disp.logical_width,
                         logical_h = new_disp.logical_height,
-                        canvas_w = vp.desktop_w,
-                        canvas_h = vp.desktop_h,
-                        video_w = vp.video_w,
-                        video_h = vp.video_h,
-                        origin_x = vp.origin_x,
-                        origin_y = vp.origin_y,
+                        surface_w = self.surface_w,
+                        surface_h = self.surface_h,
+                        proj_w = input_vp.video_w,
+                        proj_h = input_vp.video_h,
+                        proj_ox = input_vp.origin_x,
+                        proj_oy = input_vp.origin_y,
                         "orientation update applied"
                     );
 
                     match &mut self.mode {
                         StreamingMode::EgfxAvc420(egfx) => {
-                            egfx.cached_idr = None;
-                            egfx.expected_seq = None;
-                            egfx.last_seen_seq = None;
-                            egfx.gop_gate.on_reset_or_rotate();
-                            egfx.topology = configure_egfx_viewport_surface(
-                                &egfx.gfx_handle,
-                                &self.egfx_hub,
-                                vp,
-                            );
-                            self.bridge.request_avc(
-                                vp.video_w,
-                                vp.video_h,
-                                self.fps,
-                                self.bitrate_kbps,
-                                self.keyframe_interval_s,
-                                self.allow_sw,
-                            );
                             if let Some(new_sz) = desktop_resized {
+                                egfx.cached_idr = None;
+                                egfx.expected_seq = None;
+                                egfx.last_seen_seq = None;
+                                egfx.gop_gate.on_reset_or_rotate();
+                                egfx.topology = configure_egfx_viewport_surface(
+                                    &egfx.gfx_handle,
+                                    &self.egfx_hub,
+                                    new_sz.width,
+                                    new_sz.height,
+                                );
+                                self.bridge.request_avc(
+                                    self.surface_w,
+                                    self.surface_h,
+                                    self.fps,
+                                    self.bitrate_kbps,
+                                    self.keyframe_interval_s,
+                                    self.allow_sw,
+                                );
                                 return Ok(Some(DisplayUpdate::GraphicsResize(new_sz)));
                             }
+                            // In `CanvasMode::Client`, `(surface_w, surface_h)` stays constant across
+                            // rotation while SurfaceFlinger re-projects Display 0 inside the existing
+                            // VirtualDisplay surface — zero ResetGraphics or MediaCodec teardown needed!
+                            self.bridge.request_keyframe();
                         }
                         StreamingMode::LegacyRgba => {
                             if let Some(new_sz) = desktop_resized {
                                 return Ok(Some(DisplayUpdate::Resize(new_sz)));
                             }
-                            self.bridge
-                                .request_rgba(vp.video_w, vp.video_h, self.fps.min(30));
+                            self.bridge.request_rgba(
+                                self.surface_w,
+                                self.surface_h,
+                                self.fps.min(30),
+                            );
                             if let Some(black) =
                                 make_black_canvas(self.desktop_size.width, self.desktop_size.height)
                             {
@@ -1117,7 +1186,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                     }
                 }
                 SelectOutcome::Bridge(Some(SessionEvent::AvcFrame(pkt))) => {
-                    if pkt.width != self.viewport.video_w || pkt.height != self.viewport.video_h {
+                    if pkt.width != self.surface_w || pkt.height != self.surface_h {
                         continue;
                     }
                     if let StreamingMode::EgfxAvc420(egfx) = &mut self.mode {
@@ -1140,8 +1209,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                     if !matches!(self.mode, StreamingMode::LegacyRgba) {
                         continue;
                     }
-                    if frame.width != self.viewport.video_w || frame.height != self.viewport.video_h
-                    {
+                    if frame.width != self.surface_w || frame.height != self.surface_h {
                         continue;
                     }
                     let (Some(w), Some(h), Some(stride)) = (
@@ -1153,8 +1221,8 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                     };
 
                     return Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
-                        x: self.viewport.origin_x as u16,
-                        y: self.viewport.origin_y as u16,
+                        x: 0,
+                        y: 0,
                         width: w,
                         height: h,
                         format: PixelFormat::RgbA32,
@@ -1476,30 +1544,66 @@ fn dispatch_mouse_button(
     }
 }
 
-fn compute_safe_viewport(
-    desktop: DesktopSize,
+fn compute_initial_device_desktop(
+    logical_w: u32,
+    logical_h: u32,
+    max_long_edge: u32,
+) -> DesktopSize {
+    // Default initial host target assumes ~1440px desktop height; `89%` (~1280px) keeps a
+    // portrait phone window (`576x1280` for `1080x2400`) completely above the Windows taskbar
+    // with zero scrollbars and zero Smart-Sizing blur.
+    let (aw, ah) = fit_aligned_canvas(
+        logical_w.max(256),
+        logical_h.max(256),
+        max_long_edge.clamp(256, 1280),
+        8_192,
+        16,
+        16,
+    );
+    DesktopSize {
+        width: aw as u16,
+        height: ah as u16,
+    }
+}
+
+fn compute_device_desktop_for_client(
+    client_bounds: DesktopSize,
     disp: DisplayInfoSnapshot,
     max_long_edge: u32,
-) -> ViewportLayout {
-    let align_w = disp.align_w.max(16);
-    let align_h = disp.align_h.max(16);
-    compute_viewport(
-        desktop.width as u32,
-        desktop.height as u32,
-        disp.logical_width.max(align_w),
-        disp.logical_height.max(align_h),
-        max_long_edge.max(256),
-        align_w,
-        align_h,
-    )
-    .unwrap_or(ViewportLayout {
-        desktop_w: desktop.width as u32,
-        desktop_h: desktop.height as u32,
-        video_w: ((desktop.width as u32) / align_w).max(1) * align_w,
-        video_h: ((desktop.height as u32) / align_h).max(1) * align_h,
-        origin_x: 0,
-        origin_y: 0,
-    })
+) -> DesktopSize {
+    let max_edge = if disp.has_hw_avc {
+        max_long_edge.clamp(256, 4096)
+    } else {
+        max_long_edge.clamp(256, 1920)
+    };
+    let max_mbs = if disp.has_hw_avc { 36_864 } else { 8_192 };
+
+    let cw = (client_bounds.width as u32).max(256);
+    let ch = (client_bounds.height as u32).max(256);
+    let is_portrait_device = disp.logical_height > disp.logical_width;
+    let is_landscape_host = cw > ch && ch >= 900;
+
+    // Leave ~11% headroom for titlebar + Windows taskbar when fitting a tall portrait phone
+    // into a landscape Windows monitor (e.g. 1440 -> 1280 -> 576x1280 for 1080x2400).
+    let effective_max_edge = if is_portrait_device && is_landscape_host {
+        let usable_h = ((ch * 89) / 100).max(256);
+        max_edge.min(usable_h)
+    } else {
+        max_edge
+    };
+
+    let (aw, ah) = fit_aligned_canvas(
+        disp.logical_width,
+        disp.logical_height,
+        effective_max_edge,
+        max_mbs,
+        disp.align_w,
+        disp.align_h,
+    );
+    DesktopSize {
+        width: aw as u16,
+        height: ah as u16,
+    }
 }
 
 fn make_black_canvas(width: u16, height: u16) -> Option<BitmapUpdate> {
