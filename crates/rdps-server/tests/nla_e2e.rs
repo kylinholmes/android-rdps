@@ -736,8 +736,8 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             .unwrap();
         }
 
-        // Verify initial portrait V10.7 negotiation + full-desktop 1280x720 output surface at (0, 0)
-        // + SolidFill black margins + offscreen 320x720 decode surface blitted to (480, 0).
+        // Verify initial portrait V10.7 negotiation + disjoint non-overlapping black pillarbox
+        // surfaces at (0, 0) & (800, 0) + directly output-mapped 320x720 video surface at (480, 0).
         {
             let st = spy.lock().unwrap();
             assert!(
@@ -753,30 +753,28 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             assert!(
                 st.surfaces_created
                     .iter()
-                    .any(|&(_, w, h)| (w, h) == (1280, 720)),
-                "expected full-desktop 1280x720 output surface to prevent mstsc stretching, got {:?}",
+                    .any(|&(_, w, h)| (w, h) == (480, 720)),
+                "expected 480x720 black pillarbox margin surfaces, got {:?}",
                 st.surfaces_created
             );
             assert!(
                 st.surfaces_created
                     .iter()
                     .any(|&(_, w, h)| (w, h) == (320, 720)),
-                "expected 16px-aligned offscreen portrait decode surface 320x720, got {:?}",
+                "expected 16px-aligned portrait video surface 320x720, got {:?}",
                 st.surfaces_created
             );
-            assert_eq!(
-                st.surfaces_mapped.first().map(|m| (m.1, m.2)),
-                Some((0, 0)),
-                "expected output surface mapped at (0, 0), got {:?}",
+            assert!(
+                st.surfaces_mapped
+                    .iter()
+                    .any(|&(_, x, y)| (x, y) == (480, 0)),
+                "expected video surface directly mapped to output at (480, 0) for DXVA rendering, got {:?}",
                 st.surfaces_mapped
             );
-            assert!(st.solid_fills >= 1, "expected black margin SolidFill");
+            assert!(st.solid_fills >= 2, "expected black margin SolidFills");
             assert!(
-                st.surface_blits
-                    .iter()
-                    .any(|&(_, _, x, y)| (x, y) == (480, 0)),
-                "expected SurfaceToSurface centered pillarbox blit to (480, 0), got {:?}",
-                st.surface_blits
+                st.surface_blits.is_empty(),
+                "must NOT use offscreen 2D SurfaceToSurface copy on DXVA AVC420 surface"
             );
             assert!(st.idr_packets_received >= 1);
             assert!(st.p_packets_received >= 2);
@@ -802,11 +800,11 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         while tokio::time::Instant::now() < rot_deadline {
             {
                 let st = spy.lock().unwrap();
-                let saw_landscape_blit = st
-                    .surface_blits
+                let saw_landscape_mapped = st
+                    .surfaces_mapped
                     .iter()
-                    .any(|&(_, _, x, y)| (x, y) == (0, 72));
-                if saw_landscape_blit
+                    .any(|&(_, x, y)| (x, y) == (0, 72));
+                if saw_landscape_mapped
                     && st.idr_packets_received >= 2
                     && st.avc_packets_received >= 5
                 {
@@ -835,15 +833,15 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
                 st.surfaces_created
                     .iter()
                     .any(|&(_, w, h)| (w, h) == (1280, 576)),
-                "expected seamless landscape 1280x576 decode surface recreation, got {:?}",
+                "expected seamless landscape 1280x576 video surface recreation, got {:?}",
                 st.surfaces_created
             );
             assert!(
-                st.surface_blits
+                st.surfaces_mapped
                     .iter()
-                    .any(|&(_, _, x, y)| (x, y) == (0, 72)),
-                "expected centered letterbox SurfaceToSurface blit to (0, 72), got {:?}",
-                st.surface_blits
+                    .any(|&(_, x, y)| (x, y) == (0, 72)),
+                "expected landscape video surface directly mapped at (0, 72), got {:?}",
+                st.surfaces_mapped
             );
             assert!(
                 st.idr_packets_received >= 2,

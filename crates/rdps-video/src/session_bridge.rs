@@ -813,13 +813,27 @@ async fn spawn_android_session_once(
     });
 
     tokio::spawn(async move {
+        let mut child_exited = false;
         tokio::select! {
             _ = &mut shutdown_rx => {}
-            _ = child.wait() => {}
+            _ = child.wait() => {
+                child_exited = true;
+            }
         }
+        // Abort socket tasks and await their handles so the Unix domain socket closes (`EOF`),
+        // allowing `rdps-helper` `SessionWorker`'s `finally` block to restore rotation and
+        // release SurfaceFlinger's VirtualDisplay cleanly before any forced `SIGKILL`.
         writer_handle.abort();
         reader_handle.abort();
-        let _ = child.kill().await;
+        let _ = writer_handle.await;
+        let _ = reader_handle.await;
+        if !child_exited
+            && tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+        {
+            let _ = child.kill().await;
+        }
     });
 
     Ok(SessionBridge {

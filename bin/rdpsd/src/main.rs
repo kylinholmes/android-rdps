@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rdps_common::{
-    HelperUidPolicy, RdpsConfig, RootEnvProbe, SystemProbeReport, compute_nt_hash,
+    CanvasMode, HelperUidPolicy, RdpsConfig, RootEnvProbe, SystemProbeReport, compute_nt_hash,
     config::DEFAULT_CONFIG_PATH,
 };
 use rdps_input::probe_uinput;
@@ -65,6 +65,10 @@ struct Cli {
     #[arg(long)]
     user: Option<String>,
 
+    /// Atomically update `canvas_mode` (`client` or `device`) in config.
+    #[arg(long)]
+    set_canvas_mode: Option<String>,
+
     /// Print TLS certificate SHA-256 and SHA-1 fingerprints (generating cert if missing).
     #[arg(long)]
     fingerprint: bool,
@@ -116,10 +120,25 @@ async fn main() -> Result<()> {
         let mut cfg = RdpsConfig::load_or_default(&cli.config)?;
         cfg.username = user.to_string();
         cfg.nt_hash = hash;
+        if let Some(mode_raw) = &cli.set_canvas_mode {
+            cfg.canvas_mode = parse_canvas_mode_arg(mode_raw)?;
+        }
         cfg.save_atomic_0600(&cli.config)?;
         println!(
             "Credentials updated for user '{}' in {}",
             user,
+            cli.config.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(mode_raw) = &cli.set_canvas_mode {
+        let mut cfg = RdpsConfig::load_or_default(&cli.config)?;
+        cfg.canvas_mode = parse_canvas_mode_arg(mode_raw)?;
+        cfg.save_atomic_0600(&cli.config)?;
+        println!(
+            "Updated canvas_mode = {:?} in {}",
+            cfg.canvas_mode,
             cli.config.display()
         );
         return Ok(());
@@ -277,6 +296,7 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
             %bind_addr,
             user = %cfg.username,
             autostart = cfg.autostart,
+            canvas_mode = ?cfg.canvas_mode,
             policy = ?cfg.single_client_policy,
             shortcut_back = %cfg.shortcut_back,
             shortcut_home = %cfg.shortcut_home,
@@ -336,6 +356,7 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
                                             Ok(()) => {
                                                 tracing::info!(
                                                     user = %new_cfg.username,
+                                                    canvas_mode = ?new_cfg.canvas_mode,
                                                     shortcut_back = %new_cfg.shortcut_back,
                                                     shortcut_home = %new_cfg.shortcut_home,
                                                     shortcut_recents = %new_cfg.shortcut_recents,
@@ -645,6 +666,7 @@ fn print_daemon_status(cli: &Cli) -> Result<()> {
         println!("Autostart   : {}", cfg.autostart);
         println!("Listen      : {}:{}", cfg.bind_addr, cfg.port);
         println!("Username    : {} (configured={creds_ok})", cfg.username);
+        println!("Canvas Mode : {:?}", cfg.canvas_mode);
         println!(
             "Shortcuts   : Back='{}', Home='{}', Recents='{}', Rotate='{}'",
             cfg.shortcut_back, cfg.shortcut_home, cfg.shortcut_recents, cfg.rotation_shortcut
@@ -661,6 +683,14 @@ fn init_tracing(level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_new(level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+fn parse_canvas_mode_arg(raw: &str) -> Result<CanvasMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "client" => Ok(CanvasMode::Client),
+        "device" => Ok(CanvasMode::Device),
+        other => bail!("invalid canvas mode '{other}': expected 'client' or 'device'"),
+    }
 }
 
 fn read_password_from_stdin() -> Result<String> {

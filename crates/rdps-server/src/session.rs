@@ -153,7 +153,10 @@ pub fn build_rdp_server(
             egfx_hub.clone(),
             DEFAULT_MAX_FRAMES_IN_FLIGHT,
         ))))
-        .with_egfx_core_frame_ack_limit(true)
+        // Keep `egfx_core_frame_ack_limit` disabled (`false`): `TS_FRAME_ACKNOWLEDGE_CAPABILITYSET`
+        // is defined for legacy `SurfaceCommands` (`mstsc.exe` sends `1`), whereas `MS-RDPEGFX`
+        // runs its own `RDPGFX_FRAME_ACKNOWLEDGE_PDU` queue depth (`DEFAULT_MAX_FRAMES_IN_FLIGHT`).
+        .with_egfx_core_frame_ack_limit(false)
         .with_connection_policy(policy)
         .with_honor_client_desktop_size(Some(DesktopSize {
             width: 4096,
@@ -474,7 +477,9 @@ impl RdpServerDisplay for AndroidRdpDisplay {
     }
 
     async fn offers_display_control(&mut self) -> bool {
-        false
+        // Required by MS-RDPEDISP 1.3 / MS-RDPEGFX 3.3.5.14 so Windows `mstsc.exe` accepts
+        // `ResetGraphics` dimensions differing from `DemandActive` (e.g. `CanvasMode::Device`).
+        true
     }
 
     async fn updates(
@@ -699,9 +704,7 @@ fn dispatch_avc_packet_to_egfx(
         let gfx = egfx.gfx_handle.lock().unwrap();
         (gfx.frames_in_flight(), gfx.max_frames_in_flight())
     };
-    let per_au = topo.frames_per_au();
-    egfx.gop_gate
-        .sync_in_flight(in_flight.div_ceil(per_au), (max_in_flight / per_au).max(1));
+    egfx.gop_gate.sync_in_flight(in_flight, max_in_flight);
 
     match egfx
         .gop_gate

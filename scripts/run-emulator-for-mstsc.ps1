@@ -68,13 +68,12 @@ Start-Sleep -Seconds 2
 & $adb -s $serial wait-for-device
 & $adb -s $serial shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard" 2>$null | Out-Null
 
-& $adb -s $serial shell "pkill -9 rdpsd 2>/dev/null; pkill -9 rdps-helper 2>/dev/null; mkdir -p /data/adb/modules/rdpsd/bin /data/adb/rdpsd && chmod 0700 /data/adb /data/adb/rdpsd"
+& $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --stop --config /data/adb/rdpsd/rdpsd.toml 2>/dev/null; pkill -9 rdpsd 2>/dev/null; pkill -9 rdps-helper 2>/dev/null; rm -f /data/adb/rdpsd/rdpsd.log; mkdir -p /data/adb/modules/rdpsd/bin /data/adb/rdpsd && chmod 0700 /data/adb /data/adb/rdpsd"
 & $adb -s $serial push $rdpsdBin "/data/adb/modules/rdpsd/bin/rdpsd" | Out-Null
 & $adb -s $serial push $helperDex "/data/adb/modules/rdpsd/bin/rdps-helper.dex" | Out-Null
 & $adb -s $serial shell "chmod 0755 /data/adb/modules/rdpsd/bin/rdpsd && chmod 0644 /data/adb/modules/rdpsd/bin/rdps-helper.dex"
 
-& $adb -s $serial shell "printf '$Password\n' | /data/adb/modules/rdpsd/bin/rdpsd --set-password --user $Username --config /data/adb/rdpsd/rdpsd.toml"
-& $adb -s $serial shell "sed -i 's/^canvas_mode = .*/canvas_mode = \"$CanvasMode\"/' /data/adb/rdpsd/rdpsd.toml"
+& $adb -s $serial shell "printf '$Password\n' | /data/adb/modules/rdpsd/bin/rdpsd --set-password --user $Username --set-canvas-mode $CanvasMode --config /data/adb/rdpsd/rdpsd.toml"
 & $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --daemon --config /data/adb/rdpsd/rdpsd.toml"
 & $adb -s $serial forward "tcp:$HostRdpPort" "tcp:3389" | Out-Null
 

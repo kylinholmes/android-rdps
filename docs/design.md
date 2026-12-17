@@ -202,11 +202,12 @@ flowchart LR
      - PC `1920×1080` 画布 + 手机 `1440×3168`（2.2:1）：竖屏 `W_vid×H_vid = 496×1072` 居中 `(712, 4)`；旋转横屏后 `1920×864` 居中 `(0, 108)`。
      - 自定义 `.rdp`（`desktopwidth:i:496`、`desktopheight:i:1072` 或 `864×1920` 配 `smart sizing:i:1`）：`ox = 0, oy = 0`，全窗口铺满无黑边。
 
-2. **可配置画布模式（`canvas_mode`）与 RDPGFX 双层防拉伸合成管线**：
-   - **`canvas_mode = "client"`（默认，客户端全屏画布居中）**：采纳客户端请求的 `(desktopW, desktopH)`（如 `2560×1440`）。由于 Windows `mstscax.dll` 会将单个小于显示器尺寸的已映射 `Surface` 强行拉伸铺满整个显示器，服务端采用**双 Surface GPU 合成拓扑**：
-     - 创建覆盖完整显示器 `(desktopW, desktopH)` 的 `output_surface` 映射在 `(0, 0)` 并执行一次 `SolidFill(BLACK)` 填充黑边；
-     - 创建 `(W_vid, H_vid)` 的离屏未映射 `decode_surface` 接收 `WireToSurface1(AVC420)` H.264 解码输出，紧接通过 `SurfaceToSurface`（客户端本机 GPU 纹理拷贝，仅 12B 指令开销）拷贝至 `output_surface` 的居中坐标 `(ox, oy)`，确保 1:1 比例绝不拉伸；
-   - **`canvas_mode = "device"`（贴合手机原始比例零黑边窗口）**：直接按手机当前方向与对齐步长通过 `ResetGraphics(W_vid, H_vid)` + `GraphicsResize` 将 RDP 桌面本身设为手机比例（单层 `output_surface == decode_surface` 1:1 零拷贝映射，旋转时同步调整远程桌面宽高）。
+2. **可配置画布模式（`canvas_mode`）与无重叠多 Surface DXVA 直通合成管线**：
+   - **`canvas_mode = "client"`（默认，客户端全屏画布居中）**：采纳客户端请求的 `(desktopW, desktopH)`（如 `2560×1440`）。由于 Windows `mstscax.dll` 的 DXVA H.264 硬解直接渲染至已映射 `Surface` 的 DirectComposition 硬件交换链（不回写 2D `SurfaceToSurface` 位图平面），且单个小于显示器尺寸的已映射 `Surface` 会被拉伸铺满整个显示器，服务端按 `MS-RDPEGFX 3.3.5.15` 采用**无重叠分块多 Surface 直通拓扑**：
+     - 将黑边区域切分为最多 4 块互不重叠的边缘 `Surface`（左右竖边 / 上下横边）映射至对应输出坐标并执行一次 `SolidFill(BLACK)`；
+     - 将 `(W_vid, H_vid)` 的 `video_surface` **直接映射**至居中输出坐标 `MapSurfaceToOutput(ox, oy)` 并直接投递 `WireToSurface1(AVC420)`，既保留客户端 DXVA 硬件零拷贝直显，又确保 1:1 原始比例绝不拉伸；
+   - **`canvas_mode = "device"`（贴合手机原始比例零黑边窗口）**：开启 `MS-RDPEDISP`（`Microsoft::Windows::RDS::DisplayControl`）动态显示控制通道，按手机当前方向与对齐步长通过 `ResetGraphics(W_vid, H_vid)` + `GraphicsResize` 将远程桌面直接调整为手机比例（单层 `video_surface` 1:1 映射于 `(0, 0)`，旋转时无缝动态切换远程桌面宽高）。
+   - **独立 EGFX 帧确认窗口**：禁用 `TS_FRAME_ACKNOWLEDGE_CAPABILITYSET`（`SurfaceCommands` 旧能力集中 `mstsc.exe` 固定上报 `1`）对 EGFX 的限流，严格使用 `MS-RDPEGFX` 自身的 `RDPGFX_FRAME_ACKNOWLEDGE_PDU` 队列深度控制多帧并发流水线。
    - **P0 全局强制无感旋转（含桌面竖屏锁突破与退出还原）**：
      1. 收到 `Ctrl+Alt+Shift+R`（或外部全屏视频/游戏触发屏幕旋转）→ `rdps-helper` 同时开启 `IWindowManager.setFixedToUserRotation(DEFAULT_DISPLAY, ENABLED)` 与 `setIgnoreOrientationRequest(true)` 并调用 `freezeDisplayRotation` 在竖屏（`ROTATION_0`）与横屏（`ROTATION_90`）间切换，突破 `Launcher3` 等竖屏锁 App 限制；
      2. 轮询确认 `DisplayInfo` 逻辑宽高切换完成后上报 `DisplayChanged{logicalW, logicalH, rotation}`；
@@ -277,12 +278,12 @@ sequenceDiagram
     S-->>C: Licensing(VALID_CLIENT) + Demand Active
     C->>S: Confirm Active + Synchronize / Control / Font List
     S-->>C: Synchronize / Control / Font Map
-    S-->>C: FastPath Pointer (SYSPTR_NULL 消除双光标)
+    S-->>C: FastPath Pointer (DefaultPointer 启用本机 0ms 硬件光标)
 
-    S-->>C: drdynvc Create (Microsoft::Windows::RDS::Graphics)
+    S-->>C: drdynvc Create (DisplayControl + Microsoft::Windows::RDS::Graphics)
     C->>S: RDPGFX CapsAdvertise
     S-->>C: RDPGFX CapsConfirm (AVC420)
-    S-->>C: ResetGraphics(desktopW, desktopH) + CreateSurface(W_vid, H_vid) + MapSurfaceToOutput(ox, oy)
+    S-->>C: ResetGraphics(desktopW, desktopH) + 无重叠黑边 Surface(SolidFill) + MapSurfaceToOutput(video, ox, oy)
     S->>H: Start(W_vid, H_vid, fps, bitrate)
 
     loop 持续帧流 (GOP 安全背压)
