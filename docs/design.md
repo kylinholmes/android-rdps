@@ -202,16 +202,15 @@ flowchart LR
      - PC `1920×1080` 画布 + 手机 `1440×3168`（2.2:1）：竖屏 `W_vid×H_vid = 496×1072` 居中 `(712, 4)`；旋转横屏后 `1920×864` 居中 `(0, 108)`。
      - 自定义 `.rdp`（`desktopwidth:i:496`、`desktopheight:i:1072` 或 `864×1920` 配 `smart sizing:i:1`）：`ox = 0, oy = 0`，全窗口铺满无黑边。
 
-2. **RDPGFX 管线与无感旋转**：
-   - 通过 `ironrdp-egfx` 在 `drdynvc` 上打开 `Microsoft::Windows::RDS::Graphics`，所有下行 PDU 自动按 `[MS-RDPEGFX]` 包裹 `RDP_SEGMENTED_DATA`（`0xE0` 单段 / `0xE1` 超过 64KB 自动多段拆分）并走 `drdynvc` 分片。
-   - 初始化顺序：`CapsAdvertise` → `CapsConfirm`（按协商版本设置 AVC420 标志）→ `ResetGraphics(desktopW, desktopH)` → `CreateSurface(surfaceId, W_vid, H_vid)` → `MapSurfaceToOutput(surfaceId, ox, oy)`。
-   - 每帧发送：`StartFrame(frameId)` → `WireToSurface1(codecId=AVC420, Avc420BitmapStream{meta, annex_b_au})` → `EndFrame(frameId)`。
-   - **P0 无感旋转流程**（不中断 RDP 会话）：
-     1. 收到旋转快捷键 → `RotationController` 切换系统旋转；
-     2. `helper` 防抖 300ms 报 `DisplayChanged{logicalW, logicalH, rotation}`；
-     3. Rust 重新计算新 `(W_vid', H_vid', ox', oy')`，命令 `helper` 重建 `VirtualDisplay + MediaCodec`；
-     4. Rust 更新输入坐标映射参数，进入 `WaitingForIdr` 状态，发送 **`ResetGraphics(原 desktopW, 原 desktopH)`**（清屏且不触发 `mstsc` 窗口尺寸变化）→ `CreateSurface(newSurfaceId, W_vid', H_vid')` → `MapSurfaceToOutput(newSurfaceId, ox', oy')`；
-     5. 收到新 IDR 后立即出帧，完成无缝切换。
+2. **可配置画布模式（`canvas_mode`）与 RDPGFX 双层防拉伸合成管线**：
+   - **`canvas_mode = "client"`（默认，客户端全屏画布居中）**：采纳客户端请求的 `(desktopW, desktopH)`（如 `2560×1440`）。由于 Windows `mstscax.dll` 会将单个小于显示器尺寸的已映射 `Surface` 强行拉伸铺满整个显示器，服务端采用**双 Surface GPU 合成拓扑**：
+     - 创建覆盖完整显示器 `(desktopW, desktopH)` 的 `output_surface` 映射在 `(0, 0)` 并执行一次 `SolidFill(BLACK)` 填充黑边；
+     - 创建 `(W_vid, H_vid)` 的离屏未映射 `decode_surface` 接收 `WireToSurface1(AVC420)` H.264 解码输出，紧接通过 `SurfaceToSurface`（客户端本机 GPU 纹理拷贝，仅 12B 指令开销）拷贝至 `output_surface` 的居中坐标 `(ox, oy)`，确保 1:1 比例绝不拉伸；
+   - **`canvas_mode = "device"`（贴合手机原始比例零黑边窗口）**：直接按手机当前方向与对齐步长通过 `ResetGraphics(W_vid, H_vid)` + `GraphicsResize` 将 RDP 桌面本身设为手机比例（单层 `output_surface == decode_surface` 1:1 零拷贝映射，旋转时同步调整远程桌面宽高）。
+   - **P0 全局强制无感旋转（含桌面竖屏锁突破与退出还原）**：
+     1. 收到 `Ctrl+Alt+Shift+R`（或外部全屏视频/游戏触发屏幕旋转）→ `rdps-helper` 同时开启 `IWindowManager.setFixedToUserRotation(DEFAULT_DISPLAY, ENABLED)` 与 `setIgnoreOrientationRequest(true)` 并调用 `freezeDisplayRotation` 在竖屏（`ROTATION_0`）与横屏（`ROTATION_90`）间切换，突破 `Launcher3` 等竖屏锁 App 限制；
+     2. 轮询确认 `DisplayInfo` 逻辑宽高切换完成后上报 `DisplayChanged{logicalW, logicalH, rotation}`；
+     3. Rust 重算 `(W_vid', H_vid', ox', oy')`，重建 `MediaCodec` + 双层/单层 `RDPGFX Surface` 并请求新 IDR；会话断开时 `finally` 自动还原原系统旋转锁定状态。
 
 3. **GOP 安全背压状态机**：
    - 维护 `in_flight`（已发未收到 `FrameAcknowledge` 的帧数，上限默认 5）与状态 `Streaming` / `WaitingForIdr`。
@@ -246,9 +245,9 @@ stateDiagram-v2
      - 创建三类能力：标准 `EV_KEY` 键盘 + `INPUT_PROP_DIRECT` 绝对触控设备（`ABS_X: 0..physW`, `ABS_Y: 0..physH`, `BTN_TOUCH`，旋转时按 `rotation` 将逻辑坐标逆变换回物理竖屏轴向）+ 独立 `EV_REL(REL_WHEEL)` 滚轮设备。
      - 当 `input_backend = auto` 时，先探活 `InputManager.injectInputEvent`（在部分 MIUI/HyperOS 上可能抛 `SecurityException`），失败则自动降级至 `uinput`。
 
-3. **双光标消除与防粘键**：
-   - 使用 `InputManagerBackend`（`SOURCE_MOUSE`）时，会话建立后通过 FastPath Output 下发 `SYSPTR_NULL` 隐藏 Windows 本地光标，仅显示 Android 画面光标；切换 `uinput` 触控回退时恢复客户端本地光标。
-   - 维护 `pressed_keys: HashSet<Scancode>`；命中服务端快捷键拦截（如 `Ctrl+Alt+Shift+R`）或会话退出时，立即遍历补发全部 `KEY_UP`，彻底杜绝粘键。
+3. **本地零延迟硬件光标与防粘键**：
+   - 会话建立后下发 `DefaultPointer` 启用客户端本机 0ms 硬件光标（彻底消除远端编码光标 30~60ms 拖影滞后，且由于 `InputManager.injectInputEvent` 不触发内核物理外设光标精灵，天然无双光标），同时 Android 侧持续注入 `SOURCE_MOUSE` `ACTION_HOVER_MOVE` 保留按钮/网页原生 Hover 悬停高亮。
+   - 维护 `pressed_keys: HashSet<Scancode>`；命中服务端快捷键拦截（如 `Ctrl+Alt+Shift+R` / 三大金刚）或会话退出时，立即遍历补发全部 `KEY_UP`，彻底杜绝粘键。
 
 ## 6. 关键流程时序
 

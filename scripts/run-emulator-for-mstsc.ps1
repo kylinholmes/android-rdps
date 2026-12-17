@@ -4,6 +4,8 @@ param(
     [int]$HostRdpPort = 13389,
     [string]$Username = "android",
     [string]$Password = "EmuRdpPass#2026",
+    [ValidateSet("client", "device")]
+    [string]$CanvasMode = "client",
     [switch]$ShowEmulatorWindow,
     [switch]$LaunchMstsc
 )
@@ -72,6 +74,7 @@ Start-Sleep -Seconds 2
 & $adb -s $serial shell "chmod 0755 /data/adb/modules/rdpsd/bin/rdpsd && chmod 0644 /data/adb/modules/rdpsd/bin/rdps-helper.dex"
 
 & $adb -s $serial shell "printf '$Password\n' | /data/adb/modules/rdpsd/bin/rdpsd --set-password --user $Username --config /data/adb/rdpsd/rdpsd.toml"
+& $adb -s $serial shell "sed -i 's/^canvas_mode = .*/canvas_mode = \"$CanvasMode\"/' /data/adb/rdpsd/rdpsd.toml"
 & $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --daemon --config /data/adb/rdpsd/rdpsd.toml"
 & $adb -s $serial forward "tcp:$HostRdpPort" "tcp:3389" | Out-Null
 
@@ -82,6 +85,7 @@ Write-Host "============================================================="
 Write-Host " RDP Endpoint : 127.0.0.1:$HostRdpPort"
 Write-Host " Username     : $Username"
 Write-Host " Password     : $Password"
+Write-Host " Canvas Mode  : $CanvasMode (client = centered in client desktop; device = tight device window)"
 Write-Host " Shortcuts    : Esc / MouseBack = Back"
 Write-Host "                Win / Ctrl+Alt+H = Home"
 Write-Host "                Menu / Ctrl+Alt+Tab = Recents"

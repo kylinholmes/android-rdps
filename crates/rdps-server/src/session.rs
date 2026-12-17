@@ -14,7 +14,7 @@ use ironrdp_server::{
     RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerError,
     ServerErrorExt as _, ServerResult,
 };
-use rdps_common::{RdpsConfig, SingleClientPolicy};
+use rdps_common::{CanvasMode, RdpsConfig, SingleClientPolicy};
 use rdps_gfx::{FrameDecision, GopBackpressureGate, ViewportLayout, compute_viewport};
 use rdps_input::{
     ANDROID_KEYCODE_BACK, InterceptedShortcut, ModifierState, PressedKeyTracker, ScancodeKey,
@@ -27,12 +27,13 @@ use rdps_video::{
 use tokio::sync::watch;
 
 use crate::egfx::{
-    AndroidGfxFactory, EgfxSignalHub, configure_egfx_viewport_surface, submit_egfx_avc420_au,
+    AndroidGfxFactory, EgfxSignalHub, EgfxSurfaceTopology, configure_egfx_viewport_surface,
+    submit_egfx_avc420_au,
 };
 use crate::guard::{ConnectionGuard, DEFAULT_HANDSHAKE_CONCURRENCY};
 use crate::tls::ServerTlsIdentity;
 
-const DEFAULT_MAX_FRAMES_IN_FLIGHT: u32 = 5;
+const DEFAULT_MAX_FRAMES_IN_FLIGHT: u32 = 10;
 
 const ANDROID_META_SHIFT_ON: i32 = 0x01;
 const ANDROID_META_ALT_ON: i32 = 0x02;
@@ -59,6 +60,7 @@ impl LiveReloadHandle {
             let mut st = self.shared.lock().unwrap();
             st.shortcuts = shortcuts;
             st.mouse_back_button = cfg.mouse_back_button;
+            st.canvas_mode = cfg.canvas_mode;
             st.fps = cfg.fps.clamp(1, 120);
             st.bitrate_kbps = cfg.bitrate_kbps.clamp(200, 100_000);
             st.max_long_edge = cfg.max_long_edge.clamp(256, 4096);
@@ -111,6 +113,7 @@ pub fn build_rdp_server(
     let shared = Arc::new(Mutex::new(ActiveSessionState {
         shortcuts,
         mouse_back_button: cfg.mouse_back_button,
+        canvas_mode: cfg.canvas_mode,
         fps: cfg.fps.clamp(1, 120),
         bitrate_kbps: cfg.bitrate_kbps.clamp(200, 100_000),
         max_long_edge: cfg.max_long_edge.clamp(256, 4096),
@@ -136,10 +139,15 @@ pub fn build_rdp_server(
             shared: shared.clone(),
             source,
             egfx_hub: egfx_hub.clone(),
+            client_max_bounds: DesktopSize {
+                width: 1280,
+                height: 720,
+            },
             desktop_size: DesktopSize {
                 width: 1280,
                 height: 720,
             },
+            prepared_bridge: None,
         })
         .with_gfx_factory(Some(Box::new(AndroidGfxFactory::new(
             egfx_hub.clone(),
@@ -183,6 +191,7 @@ pub fn build_rdp_server(
 struct ActiveSessionState {
     shortcuts: ShortcutBindings,
     mouse_back_button: bool,
+    canvas_mode: CanvasMode,
     fps: u32,
     bitrate_kbps: u32,
     max_long_edge: u32,
@@ -210,6 +219,7 @@ impl Default for ActiveSessionState {
         Self {
             shortcuts: ShortcutBindings::default(),
             mouse_back_button: true,
+            canvas_mode: CanvasMode::Client,
             fps: 30,
             bitrate_kbps: 8000,
             max_long_edge: 1920,
@@ -395,7 +405,9 @@ struct AndroidRdpDisplay {
     shared: Arc<Mutex<ActiveSessionState>>,
     source: SessionSourceConfig,
     egfx_hub: EgfxSignalHub,
+    client_max_bounds: DesktopSize,
     desktop_size: DesktopSize,
+    prepared_bridge: Option<SessionBridge>,
 }
 
 #[async_trait::async_trait]
@@ -405,19 +417,60 @@ impl RdpServerDisplay for AndroidRdpDisplay {
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        let clamped = DesktopSize {
+        let clamped_client = DesktopSize {
             width: client_size.width.clamp(256, 4096),
             height: client_size.height.clamp(256, 4096),
         };
+        self.client_max_bounds = clamped_client;
+
+        let (canvas_mode, max_long_edge) = {
+            let st = self.shared.lock().unwrap();
+            (st.canvas_mode, st.max_long_edge)
+        };
+
+        let adopted = match canvas_mode {
+            CanvasMode::Client => {
+                self.prepared_bridge = None;
+                clamped_client
+            }
+            CanvasMode::Device => {
+                // `request_initial_size` executes strictly post-NLA, so we can query Display 0's
+                // current logical dimensions & alignment and retain the bridge for `updates()`.
+                match SessionBridge::start(&self.source).await {
+                    Ok(bridge) => {
+                        let fitted = compute_safe_viewport(
+                            clamped_client,
+                            bridge.initial_display,
+                            max_long_edge,
+                        );
+                        self.prepared_bridge = Some(bridge);
+                        DesktopSize {
+                            width: (fitted.video_w as u16).clamp(256, 4096),
+                            height: (fitted.video_h as u16).clamp(256, 4096),
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "pre-sizing session bridge failed; falling back to client desktop bounds"
+                        );
+                        self.prepared_bridge = None;
+                        clamped_client
+                    }
+                }
+            }
+        };
+
         tracing::info!(
+            ?canvas_mode,
             requested_w = client_size.width,
             requested_h = client_size.height,
-            adopted_w = clamped.width,
-            adopted_h = clamped.height,
-            "negotiated client desktop canvas size"
+            adopted_w = adopted.width,
+            adopted_h = adopted.height,
+            "negotiated RDP desktop canvas size"
         );
-        self.desktop_size = clamped;
-        clamped
+        self.desktop_size = adopted;
+        adopted
     }
 
     async fn offers_display_control(&mut self) -> bool {
@@ -428,9 +481,10 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         &mut self,
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        let (fps, bitrate_kbps, max_long_edge, keyframe_interval_s, allow_sw) = {
+        let (canvas_mode, fps, bitrate_kbps, max_long_edge, keyframe_interval_s, allow_sw) = {
             let st = self.shared.lock().unwrap();
             (
+                st.canvas_mode,
                 st.fps,
                 st.bitrate_kbps,
                 st.max_long_edge,
@@ -439,9 +493,12 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             )
         };
 
-        let bridge = SessionBridge::start(&self.source).await.map_err(|err| {
-            ServerError::reason("failed to start session bridge", format!("{err:#}"))
-        })?;
+        let bridge = match self.prepared_bridge.take() {
+            Some(b) => b,
+            None => SessionBridge::start(&self.source).await.map_err(|err| {
+                ServerError::reason("failed to start session bridge", format!("{err:#}"))
+            })?,
+        };
 
         let disp = bridge.initial_display;
         let vp = compute_safe_viewport(self.desktop_size, disp, max_long_edge);
@@ -449,6 +506,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
 
         tracing::info!(
             helper_mode = %bridge.spawn_mode,
+            ?canvas_mode,
             egfx_pipeline = client_advertised_egfx,
             has_hw_avc = disp.has_hw_avc,
             align_w = disp.align_w,
@@ -466,7 +524,9 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         );
 
         let mut pending = VecDeque::with_capacity(2);
-        pending.push_back(DisplayUpdate::HidePointer);
+        // Use crisp 0ms local hardware cursor on the RDP client while still injecting
+        // Android `SOURCE_MOUSE` `ACTION_HOVER_MOVE` hover highlights (zero double-cursor).
+        pending.push_back(DisplayUpdate::DefaultPointer);
 
         let mode = if let Some(gfx_handle) = ctx.gfx_handle {
             bridge
@@ -492,7 +552,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
                 gfx_handle,
                 ready_rx,
                 declined_rx,
-                surface_id: None,
+                topology: None,
                 gop_gate: GopBackpressureGate::new(DEFAULT_MAX_FRAMES_IN_FLIGHT),
                 expected_seq: None,
                 last_seen_seq: None,
@@ -525,6 +585,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             shared: self.shared.clone(),
             egfx_hub: self.egfx_hub.clone(),
             bridge,
+            canvas_mode,
+            client_max_bounds: self.client_max_bounds,
             desktop_size: self.desktop_size,
             viewport: vp,
             fps,
@@ -542,7 +604,7 @@ struct EgfxSession {
     gfx_handle: GfxServerHandle,
     ready_rx: watch::Receiver<u64>,
     declined_rx: watch::Receiver<bool>,
-    surface_id: Option<u16>,
+    topology: Option<EgfxSurfaceTopology>,
     gop_gate: GopBackpressureGate,
     expected_seq: Option<u64>,
     last_seen_seq: Option<u64>,
@@ -558,6 +620,8 @@ struct AndroidDisplayUpdates {
     shared: Arc<Mutex<ActiveSessionState>>,
     egfx_hub: EgfxSignalHub,
     bridge: SessionBridge,
+    canvas_mode: CanvasMode,
+    client_max_bounds: DesktopSize,
     desktop_size: DesktopSize,
     viewport: ViewportLayout,
     fps: u32,
@@ -575,12 +639,16 @@ impl AndroidDisplayUpdates {
             return;
         };
         let _ = egfx.ready_rx.borrow_and_update();
-        if let Some(sid) =
+        if let Some(topo) =
             configure_egfx_viewport_surface(&egfx.gfx_handle, &self.egfx_hub, self.viewport)
         {
-            egfx.surface_id = Some(sid);
+            egfx.topology = Some(topo);
             egfx.gop_gate.on_reset_or_rotate();
             egfx.expected_seq = None;
+            if self.canvas_mode == CanvasMode::Device {
+                self.pending
+                    .push_back(DisplayUpdate::GraphicsResize(self.desktop_size));
+            }
 
             if let Some(idr) = egfx.cached_idr.clone()
                 && idr.width == self.viewport.video_w
@@ -609,7 +677,7 @@ fn dispatch_avc_packet_to_egfx(
     pkt: &AvcFramePacket,
     check_seq: bool,
 ) {
-    let Some(surface_id) = egfx.surface_id else {
+    let Some(topo) = egfx.topology else {
         return;
     };
 
@@ -631,7 +699,9 @@ fn dispatch_avc_packet_to_egfx(
         let gfx = egfx.gfx_handle.lock().unwrap();
         (gfx.frames_in_flight(), gfx.max_frames_in_flight())
     };
-    egfx.gop_gate.sync_in_flight(in_flight, max_in_flight);
+    let per_au = topo.frames_per_au();
+    egfx.gop_gate
+        .sync_in_flight(in_flight.div_ceil(per_au), (max_in_flight / per_au).max(1));
 
     match egfx
         .gop_gate
@@ -639,15 +709,7 @@ fn dispatch_avc_packet_to_egfx(
     {
         FrameDecision::Send => {
             let ts_ms = ((pkt.pts_us / 1000) & 0xFFFF_FFFF) as u32;
-            match submit_egfx_avc420_au(
-                &egfx.gfx_handle,
-                hub,
-                surface_id,
-                pkt.width as u16,
-                pkt.height as u16,
-                &pkt.data,
-                ts_ms,
-            ) {
+            match submit_egfx_avc420_au(&egfx.gfx_handle, hub, topo, &pkt.data, ts_ms) {
                 Ok(_frame_id) => {}
                 Err(FrameSubmissionError::Backpressured { .. }) => {
                     egfx.gop_gate.on_sequence_gap();
@@ -656,7 +718,7 @@ fn dispatch_avc_packet_to_egfx(
                 Err(
                     FrameSubmissionError::NotReady | FrameSubmissionError::UnknownSurface { .. },
                 ) => {
-                    egfx.surface_id = None;
+                    egfx.topology = None;
                     egfx.gop_gate.on_reset_or_rotate();
                 }
                 Err(err) => {
@@ -680,7 +742,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
             }
 
             if let StreamingMode::EgfxAvc420(egfx) = &self.mode
-                && egfx.surface_id.is_none()
+                && egfx.topology.is_none()
                 && egfx.gfx_handle.lock().unwrap().is_ready()
             {
                 self.try_activate_egfx_surface();
@@ -738,6 +800,23 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 }
                 SelectOutcome::Bridge(None) => return Ok(None),
                 SelectOutcome::Bridge(Some(SessionEvent::DisplayChanged(new_disp))) => {
+                    let mut desktop_resized = None;
+                    if self.canvas_mode == CanvasMode::Device {
+                        let fitted = compute_safe_viewport(
+                            self.client_max_bounds,
+                            new_disp,
+                            self.max_long_edge,
+                        );
+                        let new_desktop = DesktopSize {
+                            width: (fitted.video_w as u16).clamp(256, 4096),
+                            height: (fitted.video_h as u16).clamp(256, 4096),
+                        };
+                        if new_desktop != self.desktop_size {
+                            self.desktop_size = new_desktop;
+                            desktop_resized = Some(new_desktop);
+                        }
+                    }
+
                     let vp = compute_safe_viewport(self.desktop_size, new_disp, self.max_long_edge);
                     self.viewport = vp;
                     {
@@ -746,14 +825,17 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         st.display_info = Some(new_disp);
                     }
                     tracing::info!(
+                        ?self.canvas_mode,
                         rotation = new_disp.rotation,
                         logical_w = new_disp.logical_width,
                         logical_h = new_disp.logical_height,
+                        canvas_w = vp.desktop_w,
+                        canvas_h = vp.desktop_h,
                         video_w = vp.video_w,
                         video_h = vp.video_h,
                         origin_x = vp.origin_x,
                         origin_y = vp.origin_y,
-                        "seamless orientation update within existing RDP desktop canvas"
+                        "orientation update applied"
                     );
 
                     match &mut self.mode {
@@ -762,7 +844,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                             egfx.expected_seq = None;
                             egfx.last_seen_seq = None;
                             egfx.gop_gate.on_reset_or_rotate();
-                            egfx.surface_id = configure_egfx_viewport_surface(
+                            egfx.topology = configure_egfx_viewport_surface(
                                 &egfx.gfx_handle,
                                 &self.egfx_hub,
                                 vp,
@@ -775,8 +857,14 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                                 self.keyframe_interval_s,
                                 self.allow_sw,
                             );
+                            if let Some(new_sz) = desktop_resized {
+                                return Ok(Some(DisplayUpdate::GraphicsResize(new_sz)));
+                            }
                         }
                         StreamingMode::LegacyRgba => {
+                            if let Some(new_sz) = desktop_resized {
+                                return Ok(Some(DisplayUpdate::Resize(new_sz)));
+                            }
                             self.bridge
                                 .request_rgba(vp.video_w, vp.video_h, self.fps.min(30));
                             if let Some(black) =
@@ -796,7 +884,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         if pkt.is_complete_idr {
                             egfx.cached_idr = Some(pkt.clone());
                         }
-                        if egfx.surface_id.is_some() {
+                        if egfx.topology.is_some() {
                             dispatch_avc_packet_to_egfx(
                                 egfx,
                                 &self.egfx_hub,

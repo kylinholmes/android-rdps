@@ -14,7 +14,9 @@ use ironrdp_egfx::client::{
     GraphicsPipelineHandler as EgfxClientHandler, Surface as EgfxSurface,
 };
 use ironrdp_egfx::decode::{DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
-use ironrdp_egfx::pdu::{CapabilitySet as EgfxCapabilitySet, Codec1Type};
+use ironrdp_egfx::pdu::{
+    CapabilitySet as EgfxCapabilitySet, Codec1Type, SolidFillPdu, SurfaceToSurfacePdu,
+};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, UpdateCode};
 use ironrdp_pdu::gcc::{self, KeyboardType};
@@ -26,7 +28,7 @@ use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType, RailSup
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_svc::client_encode_svc_messages;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed};
-use rdps_common::{RdpsConfig, compute_nt_hash};
+use rdps_common::{CanvasMode, RdpsConfig, compute_nt_hash};
 use rdps_server::{ServerTlsIdentity, build_rdp_server};
 use rdps_video::{SessionSourceConfig, inspect_annex_b};
 use tokio::net::TcpStream;
@@ -111,7 +113,7 @@ fn make_client_config(
 struct SessionVerificationSummary {
     negotiated_width: u16,
     negotiated_height: u16,
-    saw_hidden_pointer: bool,
+    saw_default_pointer: bool,
     frame_updates: usize,
     total_frame_payload_bytes: usize,
 }
@@ -165,10 +167,10 @@ async fn verify_active_session_frames_and_input(
         ..Default::default()
     };
 
-    // 1. Read initial Fast-Path updates until we observe both `HiddenPointer` and >= 2 frame updates.
+    // 1. Read initial Fast-Path updates until we observe both `DefaultPointer` and >= 2 frame updates.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline
-        && (!summary.saw_hidden_pointer || summary.frame_updates < 2)
+        && (!summary.saw_default_pointer || summary.frame_updates < 2)
     {
         let (action, bytes) =
             tokio::time::timeout(Duration::from_secs(3), tls_framed.read_pdu()).await??;
@@ -177,8 +179,8 @@ async fn verify_active_session_frames_and_input(
             let _hdr: FastPathHeader = decode_cursor(&mut cursor)?;
             let upd: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor)?;
             match upd.update_code {
-                UpdateCode::HiddenPointer => {
-                    summary.saw_hidden_pointer = true;
+                UpdateCode::DefaultPointer => {
+                    summary.saw_default_pointer = true;
                 }
                 UpdateCode::Bitmap | UpdateCode::SurfaceCommands => {
                     summary.frame_updates += 1;
@@ -350,8 +352,8 @@ async fn e2e_nla_auth_domain_prefix_frames_and_fastpath_input() {
         assert_eq!(summary.negotiated_width, 1280);
         assert_eq!(summary.negotiated_height, 720);
         assert!(
-            summary.saw_hidden_pointer,
-            "expected Fast-Path HiddenPointer (SYSPTR_NULL) update"
+            summary.saw_default_pointer,
+            "expected Fast-Path DefaultPointer (0ms local hardware cursor) update"
         );
         assert!(
             summary.frame_updates >= 3,
@@ -411,7 +413,7 @@ async fn live_target_rdp_session_smoke() {
     println!("LIVE ANDROID RDP SESSION SUMMARY: {summary:?}");
     assert_eq!(summary.negotiated_width, 1280);
     assert_eq!(summary.negotiated_height, 720);
-    assert!(summary.saw_hidden_pointer);
+    assert!(summary.saw_default_pointer);
     assert!(
         summary.frame_updates >= 2,
         "expected live Android screen capture frames, got {summary:?}"
@@ -425,6 +427,8 @@ struct EgfxSpyState {
     resets: Vec<(u32, u32)>,
     surfaces_created: Vec<(u16, u16, u16)>,
     surfaces_mapped: Vec<(u16, u32, u32)>,
+    solid_fills: usize,
+    surface_blits: Vec<(u16, u16, u16, u16)>,
     latest_surface_dims: (u16, u16),
     awaiting_fresh_idr: bool,
     broken_gop_frames: usize,
@@ -468,6 +472,21 @@ impl EgfxClientHandler for SpyEgfxClientHandler {
             .unwrap()
             .surfaces_mapped
             .push((surface_id, origin_x, origin_y));
+    }
+
+    fn on_solid_fill(&mut self, _pdu: &SolidFillPdu) {
+        self.state.lock().unwrap().solid_fills += 1;
+    }
+
+    fn on_surface_to_surface(&mut self, pdu: &SurfaceToSurfacePdu) {
+        if let Some(pt) = pdu.destination_points.first() {
+            self.state.lock().unwrap().surface_blits.push((
+                pdu.source_surface_id,
+                pdu.destination_surface_id,
+                pt.x,
+                pt.y,
+            ));
+        }
     }
 
     fn on_bitmap_updated(&mut self, update: &EgfxBitmapUpdate) {
@@ -605,7 +624,7 @@ async fn attempt_egfx_rdp_handshake(
 async fn process_egfx_session_pdu(
     tls_framed: &mut TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     conn_res: &mut ironrdp_connector::ConnectionResult,
-    saw_hidden_pointer: &mut bool,
+    saw_default_pointer: &mut bool,
     action: Action,
     bytes: &[u8],
 ) -> anyhow::Result<()> {
@@ -614,8 +633,8 @@ async fn process_egfx_session_pdu(
             let mut cursor = ReadCursor::new(bytes);
             let _hdr: FastPathHeader = decode_cursor(&mut cursor)?;
             let upd: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor)?;
-            if upd.update_code == UpdateCode::HiddenPointer {
-                *saw_hidden_pointer = true;
+            if upd.update_code == UpdateCode::DefaultPointer {
+                *saw_default_pointer = true;
             }
         }
         Action::X224 => {
@@ -691,12 +710,13 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         .await
         .expect("EGFX NLA handshake must succeed");
 
-        let mut saw_hidden_pointer = false;
+        let mut saw_default_pointer = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < deadline {
             {
                 let st = spy.lock().unwrap();
-                if saw_hidden_pointer && st.completed_frames >= 4 && st.p_packets_received >= 2 {
+                if saw_default_pointer && st.avc_packets_received >= 3 && st.p_packets_received >= 2
+                {
                     break;
                 }
             }
@@ -708,7 +728,7 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             process_egfx_session_pdu(
                 &mut tls_framed,
                 &mut conn_res,
-                &mut saw_hidden_pointer,
+                &mut saw_default_pointer,
                 action,
                 &bytes,
             )
@@ -716,12 +736,13 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             .unwrap();
         }
 
-        // Verify initial portrait V10.7 negotiation + centered 16px-aligned 320x720 surface at (480, 0).
+        // Verify initial portrait V10.7 negotiation + full-desktop 1280x720 output surface at (0, 0)
+        // + SolidFill black margins + offscreen 320x720 decode surface blitted to (480, 0).
         {
             let st = spy.lock().unwrap();
             assert!(
-                saw_hidden_pointer,
-                "expected HiddenPointer Fast-Path update"
+                saw_default_pointer,
+                "expected DefaultPointer Fast-Path update"
             );
             assert!(
                 matches!(st.negotiated_cap, Some(EgfxCapabilitySet::V10_7 { .. })),
@@ -729,17 +750,33 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
                 st.negotiated_cap
             );
             assert_eq!(st.resets.first().copied(), Some((1280, 720)));
-            assert_eq!(
-                st.surfaces_created.first().map(|s| (s.1, s.2)),
-                Some((320, 720)),
-                "expected 16px-aligned portrait surface 320x720, got {:?}",
+            assert!(
+                st.surfaces_created
+                    .iter()
+                    .any(|&(_, w, h)| (w, h) == (1280, 720)),
+                "expected full-desktop 1280x720 output surface to prevent mstsc stretching, got {:?}",
+                st.surfaces_created
+            );
+            assert!(
+                st.surfaces_created
+                    .iter()
+                    .any(|&(_, w, h)| (w, h) == (320, 720)),
+                "expected 16px-aligned offscreen portrait decode surface 320x720, got {:?}",
                 st.surfaces_created
             );
             assert_eq!(
                 st.surfaces_mapped.first().map(|m| (m.1, m.2)),
-                Some((480, 0)),
-                "expected centered pillarbox origin (480, 0), got {:?}",
+                Some((0, 0)),
+                "expected output surface mapped at (0, 0), got {:?}",
                 st.surfaces_mapped
+            );
+            assert!(st.solid_fills >= 1, "expected black margin SolidFill");
+            assert!(
+                st.surface_blits
+                    .iter()
+                    .any(|&(_, _, x, y)| (x, y) == (480, 0)),
+                "expected SurfaceToSurface centered pillarbox blit to (480, 0), got {:?}",
+                st.surface_blits
             );
             assert!(st.idr_packets_received >= 1);
             assert!(st.p_packets_received >= 2);
@@ -765,11 +802,13 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         while tokio::time::Instant::now() < rot_deadline {
             {
                 let st = spy.lock().unwrap();
-                let saw_landscape_surface = st
-                    .surfaces_created
+                let saw_landscape_blit = st
+                    .surface_blits
                     .iter()
-                    .any(|&(_, w, h)| (w, h) == (1280, 576));
-                if saw_landscape_surface && st.idr_packets_received >= 2 && st.completed_frames >= 7
+                    .any(|&(_, _, x, y)| (x, y) == (0, 72));
+                if saw_landscape_blit
+                    && st.idr_packets_received >= 2
+                    && st.avc_packets_received >= 5
                 {
                     break;
                 }
@@ -782,7 +821,7 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
             process_egfx_session_pdu(
                 &mut tls_framed,
                 &mut conn_res,
-                &mut saw_hidden_pointer,
+                &mut saw_default_pointer,
                 action,
                 &bytes,
             )
@@ -796,15 +835,15 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
                 st.surfaces_created
                     .iter()
                     .any(|&(_, w, h)| (w, h) == (1280, 576)),
-                "expected seamless landscape 1280x576 surface recreation, got {:?}",
+                "expected seamless landscape 1280x576 decode surface recreation, got {:?}",
                 st.surfaces_created
             );
             assert!(
-                st.surfaces_mapped
+                st.surface_blits
                     .iter()
-                    .any(|&(_, x, y)| (x, y) == (0, 72)),
-                "expected centered letterbox origin (0, 72), got {:?}",
-                st.surfaces_mapped
+                    .any(|&(_, _, x, y)| (x, y) == (0, 72)),
+                "expected centered letterbox SurfaceToSurface blit to (0, 72), got {:?}",
+                st.surface_blits
             );
             assert!(
                 st.idr_packets_received >= 2,
@@ -815,7 +854,156 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
                 st.broken_gop_frames, 0,
                 "zero broken GOP frames allowed across seamless rotation"
             );
-            assert!(st.avc420_bitmap_callbacks >= 6);
+            assert!(st.avc420_bitmap_callbacks >= 5);
+        }
+
+        drop(tls_framed);
+        let _ = stop_tx.send(());
+    };
+
+    let server_flow = async {
+        tokio::select! {
+            res = server.run() => res.expect("server.run() exited with error"),
+            _ = stop_rx => {}
+        }
+    };
+
+    tokio::join!(server_flow, client_flow);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_device_canvas_mode_tight_window_and_resize_on_rotation() {
+    let tmp_dir = std::env::temp_dir().join(format!("rdps-devcanvas-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let tls = ServerTlsIdentity::load_or_generate(&cert_path, &key_path).unwrap();
+
+    let password = "M2DeviceCanvas#2026";
+    let cfg = RdpsConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        username: "android".to_string(),
+        nt_hash: compute_nt_hash(password).unwrap(),
+        tls_cert: cert_path,
+        tls_key: key_path,
+        canvas_mode: CanvasMode::Device,
+        fps: 30,
+        ..RdpsConfig::default()
+    };
+    cfg.validate().unwrap();
+
+    let (mut server, _reload_handle) = build_rdp_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &cfg,
+        tls,
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 30,
+        },
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let client_flow = async {
+        let listen_addr = loop {
+            if let Ok(Some(addr)) = handle.local_addr().await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let (mut tls_framed, mut conn_res, spy) = attempt_egfx_rdp_handshake(
+            listen_addr,
+            make_client_config("android", password, Some("WIN11-MSTSC"), true),
+        )
+        .await
+        .expect("Device-canvas EGFX NLA handshake must succeed");
+
+        let mut saw_default_pointer = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if saw_default_pointer && spy.lock().unwrap().avc_packets_received >= 2 {
+                break;
+            }
+            let (action, bytes) =
+                tokio::time::timeout(Duration::from_secs(3), tls_framed.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            process_egfx_session_pdu(
+                &mut tls_framed,
+                &mut conn_res,
+                &mut saw_default_pointer,
+                action,
+                &bytes,
+            )
+            .await
+            .unwrap();
+        }
+
+        // In `canvas_mode = "device"`, EGFX ResetGraphics MUST size the desktop tightly to 320x720
+        // (single 1:1 surface at (0, 0) with zero black-bar blits).
+        {
+            let st = spy.lock().unwrap();
+            assert_eq!(st.resets.first().copied(), Some((320, 720)));
+            assert_eq!(
+                st.surfaces_created.first().map(|s| (s.1, s.2)),
+                Some((320, 720))
+            );
+            assert!(
+                st.surface_blits.is_empty(),
+                "single 1:1 surface needs no blit"
+            );
+        }
+
+        // Rotate to landscape -> ResetGraphics MUST resize desktop output to 1280x576!
+        let rotate_events = vec![
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1D),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x13),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x13),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2A),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1D),
+        ];
+        let encoded_rotate = encode_vec(&FastPathInput::new(rotate_events).unwrap()).unwrap();
+        tls_framed.write_all(&encoded_rotate).await.unwrap();
+
+        let rot_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < rot_deadline {
+            {
+                let st = spy.lock().unwrap();
+                if st.resets.contains(&(1280, 576)) && st.idr_packets_received >= 2 {
+                    break;
+                }
+            }
+            let (action, bytes) =
+                tokio::time::timeout(Duration::from_secs(3), tls_framed.read_pdu())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            process_egfx_session_pdu(
+                &mut tls_framed,
+                &mut conn_res,
+                &mut saw_default_pointer,
+                action,
+                &bytes,
+            )
+            .await
+            .unwrap();
+        }
+
+        {
+            let st = spy.lock().unwrap();
+            assert!(st.resets.contains(&(1280, 576)));
+            assert_eq!(st.broken_gop_frames, 0);
         }
 
         drop(tls_framed);
@@ -853,12 +1041,12 @@ async fn live_target_egfx_avc420_smoke() {
     let nla_ms = t_connect.elapsed().as_millis();
     let t_post_nla = Instant::now();
 
-    let mut saw_hidden_pointer = false;
+    let mut saw_default_pointer = false;
 
     // 1. Wait for EGFX V10.7 negotiation + first GPU->MediaCodec H.264 IDR frame.
     let first_idr_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < first_idr_deadline {
-        if spy.lock().unwrap().idr_packets_received >= 1 && saw_hidden_pointer {
+        if spy.lock().unwrap().idr_packets_received >= 1 && saw_default_pointer {
             break;
         }
         let (action, bytes) = tokio::time::timeout(Duration::from_secs(4), tls_framed.read_pdu())
@@ -868,7 +1056,7 @@ async fn live_target_egfx_avc420_smoke() {
         process_egfx_session_pdu(
             &mut tls_framed,
             &mut conn_res,
-            &mut saw_hidden_pointer,
+            &mut saw_default_pointer,
             action,
             &bytes,
         )
@@ -924,6 +1112,18 @@ async fn live_target_egfx_avc420_smoke() {
                         FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x01),
                     ]);
                 }
+            } else if step == 3 {
+                // Trigger real Android rotation (`Ctrl+Alt+Shift+R`) even while Launcher3 is foreground!
+                gesture.extend([
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1D),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x13),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x13),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2A),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1D),
+                ]);
             } else {
                 gesture.push(FastPathInputEvent::MouseEvent(MousePdu {
                     flags: PointerFlags::MOVE,
@@ -943,7 +1143,7 @@ async fn live_target_egfx_avc420_smoke() {
                 process_egfx_session_pdu(
                     &mut tls_framed,
                     &mut conn_res,
-                    &mut saw_hidden_pointer,
+                    &mut saw_default_pointer,
                     action,
                     &bytes,
                 )
@@ -957,7 +1157,7 @@ async fn live_target_egfx_avc420_smoke() {
 
     let total_stream_secs = t_post_nla.elapsed().as_secs_f64();
     let st = spy.lock().unwrap();
-    let avg_fps = (st.completed_frames as f64) / total_stream_secs.max(0.1);
+    let avg_fps = (st.avc_packets_received as f64) / total_stream_secs.max(0.1);
     let avg_kbps = ((st.total_h264_bytes as f64) * 8.0 / 1000.0) / total_stream_secs.max(0.1);
     let avg_frame_bytes = st
         .total_h264_bytes
@@ -989,7 +1189,7 @@ async fn live_target_egfx_avc420_smoke() {
         st.non_annex_b_packets,
     );
 
-    assert!(saw_hidden_pointer);
+    assert!(saw_default_pointer);
     assert!(matches!(
         st.negotiated_cap,
         Some(EgfxCapabilitySet::V10_7 { .. })

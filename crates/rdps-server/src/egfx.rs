@@ -4,9 +4,10 @@ use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{
     Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags,
     CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
-    CapabilitySet,
+    CapabilitySet, Color, Point,
 };
 use ironrdp_egfx::server::{FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent,
     ServerEventSender,
@@ -209,48 +210,129 @@ pub fn capability_set_supports_avc420(cap: &CapabilitySet) -> bool {
     }
 }
 
-/// Resets/recreates the centered 16px-aligned surface inside `(desktop_w, desktop_h)` on `gfx_handle`
-/// and flushes `ResetGraphics + CreateSurface + MapSurfaceToOutput` to the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgfxSurfaceTopology {
+    /// Full-desktop `(desktop_w, desktop_h)` surface mapped at `(0, 0)` so Windows `mstsc.exe`
+    /// never stretches a smaller portrait surface across a wider monitor SwapChain.
+    pub output_surface_id: u16,
+    /// Target surface for `WireToSurface1(AVC420)`. Equals `output_surface_id` when
+    /// `(video_w, video_h) == (desktop_w, desktop_h)`, or an unmapped offscreen surface
+    /// blitted onto `(origin_x, origin_y)` via `SurfaceToSurface` otherwise.
+    pub decode_surface_id: u16,
+    pub origin_x: u16,
+    pub origin_y: u16,
+    pub video_w: u16,
+    pub video_h: u16,
+}
+
+impl EgfxSurfaceTopology {
+    pub fn requires_compositing_blit(&self) -> bool {
+        self.output_surface_id != self.decode_surface_id
+    }
+
+    pub fn frames_per_au(&self) -> u32 {
+        if self.requires_compositing_blit() {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Resets the `(desktop_w, desktop_h)` EGFX monitor output buffer, paints black letterbox/pillarbox
+/// margins when `(video_w, video_h)` differs from `(desktop_w, desktop_h)`, and prepares the
+/// 16px-aligned H.264 decode surface.
 pub fn configure_egfx_viewport_surface(
     gfx_handle: &GfxServerHandle,
     hub: &EgfxSignalHub,
     vp: ViewportLayout,
-) -> Option<u16> {
+) -> Option<EgfxSurfaceTopology> {
     let mut gfx = gfx_handle.lock().unwrap();
     if !gfx.is_ready() || !gfx.supports_avc420() {
         return None;
     }
 
-    // `resize` deletes any prior surfaces, clears pending unacked frame state, and queues
-    // `ResetGraphics(desktop_w, desktop_h)` (which clears letterbox/pillarbox margins to black
-    // without changing the client's window geometry!).
-    gfx.resize(vp.desktop_w as u16, vp.desktop_h as u16);
-    let surface_id = gfx.create_surface(vp.video_w as u16, vp.video_h as u16)?;
-    if !gfx.map_surface_to_output(surface_id, vp.origin_x, vp.origin_y) {
+    let desktop_w = vp.desktop_w as u16;
+    let desktop_h = vp.desktop_h as u16;
+    let video_w = vp.video_w as u16;
+    let video_h = vp.video_h as u16;
+
+    // `resize` deletes prior surfaces, clears pending unacked frame state, and queues
+    // `ResetGraphics(desktop_w, desktop_h)`.
+    gfx.resize(desktop_w, desktop_h);
+
+    let output_surface_id = gfx.create_surface(desktop_w, desktop_h)?;
+    if !gfx.map_surface_to_output(output_surface_id, 0, 0) {
         return None;
     }
+
+    let decode_surface_id = if video_w == desktop_w && video_h == desktop_h {
+        output_surface_id
+    } else {
+        let _ = gfx.try_send_solid_fill(
+            output_surface_id,
+            Color {
+                b: 0,
+                g: 0,
+                r: 0,
+                xa: 0xFF,
+            },
+            vec![ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: desktop_w,
+                bottom: desktop_h,
+            }],
+            0,
+        );
+        gfx.create_surface(video_w, video_h)?
+    };
+
     let _ = hub.flush_gfx_output(&mut gfx);
-    Some(surface_id)
+    Some(EgfxSurfaceTopology {
+        output_surface_id,
+        decode_surface_id,
+        origin_x: vp.origin_x as u16,
+        origin_y: vp.origin_y as u16,
+        video_w,
+        video_h,
+    })
 }
 
-/// Submits a single Annex-B H.264 access unit over `WireToSurface1(AVC420)` and flushes DVC output.
+/// Submits a single Annex-B H.264 access unit over `WireToSurface1(AVC420)` (plus a client-GPU
+/// `SurfaceToSurface` centered blit when letterboxed/pillarboxed) and flushes DVC output.
 pub fn submit_egfx_avc420_au(
     gfx_handle: &GfxServerHandle,
     hub: &EgfxSignalHub,
-    surface_id: u16,
-    video_w: u16,
-    video_h: u16,
+    topo: EgfxSurfaceTopology,
     annex_b_au: &[u8],
     timestamp_ms: u32,
 ) -> Result<u32, FrameSubmissionError> {
-    let region = Avc420Region::full_frame(video_w, video_h, 22);
+    let region = Avc420Region::full_frame(topo.video_w, topo.video_h, 22);
     let mut gfx = gfx_handle.lock().unwrap();
     let frame_id = gfx.try_send_avc420_frame(
-        surface_id,
+        topo.decode_surface_id,
         annex_b_au,
         std::slice::from_ref(&region),
         timestamp_ms,
     )?;
+    if topo.requires_compositing_blit() {
+        let _ = gfx.try_send_surface_to_surface(
+            topo.decode_surface_id,
+            ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: topo.video_w,
+                bottom: topo.video_h,
+            },
+            topo.output_surface_id,
+            vec![Point {
+                x: topo.origin_x,
+                y: topo.origin_y,
+            }],
+            timestamp_ms,
+        )?;
+    }
     let _ = hub.flush_gfx_output(&mut gfx);
     Ok(frame_id)
 }

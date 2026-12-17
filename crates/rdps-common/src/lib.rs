@@ -7,7 +7,7 @@ pub use auth::{
     verify_nt_hash,
 };
 pub use config::{
-    ConfigError, HelperUidPolicy, InputBackendPolicy, RdpsConfig, SingleClientPolicy,
+    CanvasMode, ConfigError, HelperUidPolicy, InputBackendPolicy, RdpsConfig, SingleClientPolicy,
 };
 pub use probe::{
     CaptureBackendProbe, DisplayInfoProbe, EncoderInfo, HelperProbeReport, InputProbe,

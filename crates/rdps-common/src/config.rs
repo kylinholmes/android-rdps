@@ -68,6 +68,18 @@ pub enum SingleClientPolicy {
     Reject,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasMode {
+    /// Adopt client-requested desktop canvas size (e.g. 2560x1440 fullscreen) and center
+    /// the 1:1 aspect-ratio Android screen inside black pillarbox/letterbox margins.
+    #[default]
+    Client,
+    /// Size the RDP desktop window itself to match the Android screen's 16px-aligned
+    /// aspect ratio (zero black bars; dynamically resizes desktop on rotation).
+    Device,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RdpsConfig {
@@ -80,6 +92,7 @@ pub struct RdpsConfig {
     pub strict_domain: Option<String>,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
+    pub canvas_mode: CanvasMode,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub max_long_edge: u32,
@@ -111,6 +124,7 @@ impl Default for RdpsConfig {
             strict_domain: None,
             tls_cert: PathBuf::from(DEFAULT_CERT_PATH),
             tls_key: PathBuf::from(DEFAULT_KEY_PATH),
+            canvas_mode: CanvasMode::Client,
             fps: 30,
             bitrate_kbps: 8000,
             max_long_edge: 1920,

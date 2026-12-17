@@ -8,6 +8,7 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -33,16 +34,23 @@ public final class SessionWorker {
     private static final int FLAG_KEYFRAME = 1 << 0;
     private static final int FLAG_RAW_RGBA = 1 << 4;
 
+    private static final int FIXED_TO_USER_ROTATION_DEFAULT = 0;
+    private static final int FIXED_TO_USER_ROTATION_ENABLED = 2;
+
     private final Object writeLock = new Object();
+    private final Object rotationLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
 
     private OutputStream out;
     private InputBridge inputBridge;
-    private DisplayCapture.DisplaySnapshot currentDisplay;
+    private volatile DisplayCapture.DisplaySnapshot currentDisplay;
     private Thread captureThread;
     private volatile AvcEncoder.StreamingSession activeAvcSession;
     private long mouseDownTime = 0L;
+    private boolean rotationOverridden = false;
+    private boolean initialRotationFrozen = false;
+    private int initialRotation = 0;
 
     public void run(String socketPath) throws Exception {
         try (LocalSocket sock = new LocalSocket()) {
@@ -97,6 +105,7 @@ public final class SessionWorker {
         } finally {
             running.set(false);
             stopCapture();
+            restoreRotationIfNeeded();
         }
     }
 
@@ -180,6 +189,7 @@ public final class SessionWorker {
 
                 byte[] cachedCsd = null;
                 MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                long nextDisplayPollMs = SystemClock.uptimeMillis() + 500L;
 
                 while (running.get() && captureRunning.get()) {
                     int idx = session.codec.dequeueOutputBuffer(bi, 50_000L);
@@ -211,6 +221,12 @@ public final class SessionWorker {
                         }
                     } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         cachedCsd = AvcEncoder.extractCsdFromFormat(session.codec.getOutputFormat());
+                    }
+
+                    long nowMs = SystemClock.uptimeMillis();
+                    if (nowMs >= nextDisplayPollMs) {
+                        nextDisplayPollMs = nowMs + 500L;
+                        pollExternalDisplayRotationChange();
                     }
                 }
             } catch (Throwable t) {
@@ -437,24 +453,196 @@ public final class SessionWorker {
         }
     }
 
-    private void rotateNext() {
-        try {
-            DisplayCapture.DisplaySnapshot snap = DisplayCapture.queryDefaultDisplay();
-            int nextRot = (snap.rotation + 1) & 3;
-            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
-            if (wms != null) {
-                try {
-                    Method m = wms.getClass().getMethod("freezeRotation", int.class, String.class);
-                    m.invoke(wms, nextRot, "rdps-helper");
-                } catch (NoSuchMethodException e) {
-                    Method m = wms.getClass().getMethod("freezeRotation", int.class);
-                    m.invoke(wms, nextRot);
+    private void pollExternalDisplayRotationChange() {
+        synchronized (rotationLock) {
+            try {
+                DisplayCapture.DisplaySnapshot latest = DisplayCapture.queryDefaultDisplay();
+                DisplayCapture.DisplaySnapshot prev = currentDisplay;
+                if (prev != null
+                        && (latest.logicalWidth != prev.logicalWidth
+                                || latest.logicalHeight != prev.logicalHeight
+                                || latest.rotation != prev.rotation)) {
+                    currentDisplay = latest;
+                    sendDisplayInfoEvent(latest);
                 }
+            } catch (Throwable ignored) {
             }
-            Thread.sleep(350);
-            currentDisplay = DisplayCapture.queryDefaultDisplay();
-            sendDisplayInfoEvent(currentDisplay);
+        }
+    }
+
+    private void rotateNext() {
+        synchronized (rotationLock) {
+            try {
+                DisplayCapture.DisplaySnapshot snap = DisplayCapture.queryDefaultDisplay();
+                // Toggle cleanly between Portrait (ROTATION_0 = 0) and Landscape (ROTATION_90 = 1)
+                int nextRot = (snap.rotation == 0 || snap.rotation == 2) ? 1 : 0;
+
+                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+                Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+
+                if (!rotationOverridden) {
+                    initialRotation = snap.rotation;
+                    initialRotationFrozen = queryIsRotationFrozen(wms);
+                    rotationOverridden = true;
+                }
+
+                // 1. Force WindowManager to honor userRotation even when Launcher3 or a portrait-locked
+                //    app (`screenOrientation="nosensor"`) is in the foreground.
+                applyFixedToUserRotation(wms, FIXED_TO_USER_ROTATION_ENABLED);
+                applyIgnoreOrientationRequest(wms, true);
+
+                // 2. Lock Display 0 to `nextRot`.
+                applyFreezeRotation(wms, nextRot);
+
+                // 3. Wait up to 1200ms for DisplayInfo to reflect the new rotation & logical dimensions
+                //    before notifying Rust to rebuild the H.264 encoder & RDPGFX surfaces.
+                long deadline = SystemClock.uptimeMillis() + 1200L;
+                DisplayCapture.DisplaySnapshot updated = snap;
+                while (SystemClock.uptimeMillis() < deadline) {
+                    Thread.sleep(40L);
+                    updated = DisplayCapture.queryDefaultDisplay();
+                    if (updated.rotation == nextRot || updated.logicalWidth != snap.logicalWidth) {
+                        break;
+                    }
+                }
+                currentDisplay = updated;
+                sendDisplayInfoEvent(currentDisplay);
+            } catch (Throwable t) {
+                System.err.println("rdps-helper rotate error: " + DisplayCapture.unwrapMessage(t));
+            }
+        }
+    }
+
+    private void restoreRotationIfNeeded() {
+        synchronized (rotationLock) {
+            if (!rotationOverridden) {
+                return;
+            }
+            rotationOverridden = false;
+            try {
+                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+                Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+                applyIgnoreOrientationRequest(wms, false);
+                applyFixedToUserRotation(wms, FIXED_TO_USER_ROTATION_DEFAULT);
+                if (initialRotationFrozen) {
+                    applyFreezeRotation(wms, initialRotation);
+                } else {
+                    applyThawRotation(wms);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean queryIsRotationFrozen(Object wms) {
+        if (wms == null) {
+            return false;
+        }
+        try {
+            Method m = wms.getClass().getMethod("isDisplayRotationFrozen", int.class);
+            return Boolean.TRUE.equals(m.invoke(wms, Display.DEFAULT_DISPLAY));
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = wms.getClass().getMethod("isRotationFrozen");
+            return Boolean.TRUE.equals(m.invoke(wms));
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void applyFixedToUserRotation(Object wms, int mode) {
+        boolean applied = false;
+        if (wms != null) {
+            try {
+                Method m = wms.getClass().getMethod("setFixedToUserRotation", int.class, int.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY, mode);
+                applied = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!applied) {
+            String arg = mode == FIXED_TO_USER_ROTATION_ENABLED ? "enabled" : "default";
+            runShellCmdQuiet(new String[]{"cmd", "window", "fixed-to-user-rotation", "-d", "0", arg});
+        }
+    }
+
+    private static void applyIgnoreOrientationRequest(Object wms, boolean ignore) {
+        if (wms != null) {
+            try {
+                Method m = wms.getClass().getMethod("setIgnoreOrientationRequest", int.class, boolean.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY, ignore);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        runShellCmdQuiet(new String[]{"cmd", "window", "set-ignore-orientation-request", "-d", "0", ignore ? "true" : "false"});
+    }
+
+    private static void applyFreezeRotation(Object wms, int rotation) {
+        if (wms != null) {
+            try {
+                Method m = wms.getClass().getMethod("freezeDisplayRotation", int.class, int.class, String.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY, rotation, "rdps-helper");
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("freezeDisplayRotation", int.class, int.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY, rotation);
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("freezeRotation", int.class, String.class);
+                m.invoke(wms, rotation, "rdps-helper");
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("freezeRotation", int.class);
+                m.invoke(wms, rotation);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        runShellCmdQuiet(new String[]{"cmd", "window", "user-rotation", "-d", "0", "lock", Integer.toString(rotation)});
+    }
+
+    private static void applyThawRotation(Object wms) {
+        if (wms != null) {
+            try {
+                Method m = wms.getClass().getMethod("thawDisplayRotation", int.class, String.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY, "rdps-helper");
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("thawDisplayRotation", int.class);
+                m.invoke(wms, Display.DEFAULT_DISPLAY);
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("thawRotation", String.class);
+                m.invoke(wms, "rdps-helper");
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = wms.getClass().getMethod("thawRotation");
+                m.invoke(wms);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        runShellCmdQuiet(new String[]{"cmd", "window", "user-rotation", "-d", "0", "free"});
+    }
+
+    private static void runShellCmdQuiet(String[] cmd) {
+        try {
+            Process p = Runtime.getRuntime().exec(cmd);
+            p.waitFor();
         } catch (Throwable ignored) {
         }
     }

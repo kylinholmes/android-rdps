@@ -623,6 +623,7 @@ fn print_daemon_status(cli: &Cli) -> Result<()> {
             "bind_addr": cfg.bind_addr,
             "port": cfg.port,
             "username": cfg.username,
+            "canvas_mode": cfg.canvas_mode,
             "mouse_back_button": cfg.mouse_back_button,
             "shortcut_back": cfg.shortcut_back,
             "shortcut_home": cfg.shortcut_home,
