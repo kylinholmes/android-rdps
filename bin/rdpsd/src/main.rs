@@ -14,7 +14,7 @@ use rdps_common::{
 };
 use rdps_input::probe_uinput;
 use rdps_server::{ServerTlsIdentity, build_rdp_server, parse_shortcuts_from_config};
-use rdps_video::{SessionSourceConfig, run_helper_probe};
+use rdps_video::{SessionSourceConfig, run_helper_probe, wait_for_helpers_exit};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -413,7 +413,7 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
             SessionSourceConfig::Mock {
                 logical_width: 1080,
                 logical_height: 2400,
-                fps: cfg.fps,
+                fps: if cfg.fps == 0 { 30 } else { cfg.fps },
             }
         } else {
             SessionSourceConfig::AndroidHelper {
@@ -468,6 +468,8 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
                             SupervisorSignal::Shutdown => {
                                 tracing::info!("Shutdown signal received; stopping RDP server");
                                 let _ = server_handle.quit("daemon shutdown signal");
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_fut).await;
+                                wait_for_helpers_exit(Duration::from_secs(2)).await;
                                 break SupervisorSignal::Shutdown;
                             }
                             SupervisorSignal::Reload => {
@@ -486,6 +488,8 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
                                                 "Reload requires listener re-bind or standby transition; restarting listener loop"
                                             );
                                             let _ = server_handle.quit("listener reload");
+                                            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_fut).await;
+                                            wait_for_helpers_exit(Duration::from_secs(2)).await;
                                             break SupervisorSignal::Reload;
                                         }
                                         match reload_handle.reload_from_config(&new_cfg) {

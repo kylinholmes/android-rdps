@@ -9,5 +9,5 @@ pub use ipc::{
 };
 pub use session_bridge::{
     AvcFramePacket, ControlCommand, DisplayInfoSnapshot, InputCommand, InputCommandSender,
-    RgbaFramePacket, SessionBridge, SessionEvent, SessionSourceConfig,
+    RgbaFramePacket, SessionBridge, SessionEvent, SessionSourceConfig, wait_for_helpers_exit,
 };

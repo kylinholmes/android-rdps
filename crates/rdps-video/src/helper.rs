@@ -198,9 +198,12 @@ pub(crate) fn configure_child_process(drop_to_shell: bool) -> std::io::Result<()
         }
 
         // CRITICAL: Must set PR_SET_PDEATHSIG *after* setuid(), because Linux clears pdeath_signal on uid change!
+        // Use SIGTERM (not SIGKILL) so ART runs `rdps-helper`'s JVM shutdown hook to remove the
+        // SurfaceFlinger cursor overlay and restore physical display power/rotation even if `rdpsd`
+        // crashes or is forcefully killed.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
         }
     }
     Ok(())

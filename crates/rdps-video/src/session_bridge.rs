@@ -1,5 +1,38 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+static ACTIVE_HELPER_PROCESSES: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits up to `timeout` for all spawned `rdps-helper` session processes to complete graceful
+/// teardown (cursor overlay removal, display power/rotation restore, MediaCodec release).
+pub async fn wait_for_helpers_exit(timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while ACTIVE_HELPER_PROCESSES.load(Ordering::Acquire) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+struct ActiveHelperGuard;
+
+#[cfg(unix)]
+impl ActiveHelperGuard {
+    fn acquire() -> Self {
+        ACTIVE_HELPER_PROCESSES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ActiveHelperGuard {
+    fn drop(&mut self) {
+        ACTIVE_HELPER_PROCESSES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[cfg(unix)]
 use anyhow::Context;
@@ -96,6 +129,9 @@ pub enum ControlCommand {
     },
     SetScreenOff {
         off: bool,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
     },
     Stop,
 }
@@ -229,6 +265,12 @@ impl SessionBridge {
             .try_send(ControlCommand::SetScreenOff { off });
     }
 
+    pub fn set_bitrate(&self, bitrate_kbps: u32) {
+        let _ = self
+            .control_tx
+            .try_send(ControlCommand::SetBitrate { bitrate_kbps });
+    }
+
     pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         self.control_tx
             .send(ControlCommand::StartRgba { width, height, fps })
@@ -318,7 +360,8 @@ impl SessionBridge {
                                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             }
                             Some(ControlCommand::SetCursor { .. })
-                            | Some(ControlCommand::SetScreenOff { .. }) => {}
+                            | Some(ControlCommand::SetScreenOff { .. })
+                            | Some(ControlCommand::SetBitrate { .. }) => {}
                             Some(ControlCommand::Stop) => {
                                 mode = MockMode::Idle;
                             }
@@ -395,10 +438,15 @@ impl SessionBridge {
         }
         let staged_dex = stage_helper_dex_for_runtime(helper_dex)?;
 
-        let attempts: Vec<(&str, bool)> = match uid_policy {
-            HelperUidPolicy::Auto => vec![("root(uid=0)", false), ("shell(uid=2000)", true)],
-            HelperUidPolicy::Shell => vec![("shell(uid=2000)", true)],
-            HelperUidPolicy::Root => vec![("root(uid=0)", false)],
+        let running_as_root = unsafe { libc::geteuid() == 0 };
+        let attempts: Vec<(&str, bool)> = if !running_as_root {
+            vec![("shell(no-root)", false)]
+        } else {
+            match uid_policy {
+                HelperUidPolicy::Auto => vec![("root(uid=0)", false), ("shell(uid=2000)", true)],
+                HelperUidPolicy::Shell => vec![("shell(uid=2000)", true)],
+                HelperUidPolicy::Root => vec![("root(uid=0)", false)],
+            }
         };
 
         let mut errors = Vec::new();
@@ -618,7 +666,11 @@ async fn spawn_android_session_once(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        // Do NOT set `kill_on_drop(true)`: runtime teardown would send an uncatchable `SIGKILL`
+        // before `rdps-helper` can remove its SurfaceFlinger cursor overlay. Instead we explicitly
+        // close stdin (EOF) -> SIGTERM -> SIGKILL below, and `PR_SET_PDEATHSIG = SIGTERM` handles
+        // unexpected parent death gracefully via ART's shutdown hook.
+        .kill_on_drop(false);
 
     unsafe {
         cmd.pre_exec(move || configure_child_process(drop_to_shell));
@@ -627,6 +679,7 @@ async fn spawn_android_session_once(
     let mut child = cmd
         .spawn()
         .context("failed to spawn rdps-helper --session --stdio")?;
+    let active_guard = ActiveHelperGuard::acquire();
     let mut writer = child.stdin.take().context("missing child stdin pipe")?;
     let mut reader = child.stdout.take().context("missing child stdout pipe")?;
     if let Some(stderr) = child.stderr.take() {
@@ -674,11 +727,15 @@ async fn spawn_android_session_once(
     let initial_display = match init_res {
         Ok(Ok(disp)) => disp,
         Ok(Err(err)) => {
+            drop(writer);
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(err);
         }
         Err(_) => {
+            drop(writer);
             let _ = child.kill().await;
+            let _ = child.wait().await;
             bail!("timed out waiting for initial display_info from rdps-helper");
         }
     };
@@ -709,6 +766,7 @@ async fn spawn_android_session_once(
                         ControlCommand::RequestKeyframe
                         | ControlCommand::SetCursor { .. }
                         | ControlCommand::SetScreenOff { .. }
+                        | ControlCommand::SetBitrate { .. }
                         | ControlCommand::Stop => {}
                     }
                     let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
@@ -836,6 +894,7 @@ async fn spawn_android_session_once(
     });
 
     tokio::spawn(async move {
+        let _active_guard = active_guard;
         let mut child_exited = false;
         tokio::select! {
             _ = &mut shutdown_rx => {}
@@ -843,19 +902,32 @@ async fn spawn_android_session_once(
                 child_exited = true;
             }
         }
-        // Abort socket tasks and await their handles so the Unix domain socket closes (`EOF`),
-        // allowing `rdps-helper` `SessionWorker`'s `finally` block to restore rotation and
-        // release SurfaceFlinger's VirtualDisplay cleanly before any forced `SIGKILL`.
+        // Abort pipe tasks and await their handles so child stdin closes (`EOF`), allowing
+        // `rdps-helper`'s `finally` block to remove its SurfaceFlinger cursor overlay, restore
+        // display power/rotation, and release MediaCodec cleanly before any signal is needed.
         writer_handle.abort();
         reader_handle.abort();
         let _ = writer_handle.await;
         let _ = reader_handle.await;
         if !child_exited
-            && tokio::time::timeout(Duration::from_millis(500), child.wait())
+            && tokio::time::timeout(Duration::from_millis(800), child.wait())
                 .await
                 .is_err()
         {
-            let _ = child.kill().await;
+            if let Some(pid) = child.id() {
+                // Escalate to SIGTERM first so ART's JVM shutdown hook cleans up SurfaceFlinger
+                // even if the main thread is blocked in rotation/MediaCodec.
+                unsafe {
+                    let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+            if tokio::time::timeout(Duration::from_millis(800), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
     });
 

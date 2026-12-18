@@ -68,7 +68,7 @@ Start-Sleep -Seconds 2
 & $adb -s $serial wait-for-device
 & $adb -s $serial shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard" 2>$null | Out-Null
 
-& $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --stop --config /data/adb/rdpsd/rdpsd.toml 2>/dev/null; pkill -9 rdpsd 2>/dev/null; pkill -9 rdps-helper 2>/dev/null; rm -f /data/adb/rdpsd/rdpsd.log; mkdir -p /data/adb/modules/rdpsd/bin /data/adb/rdpsd && chmod 0700 /data/adb /data/adb/rdpsd"
+& $adb -s $serial shell "/data/adb/modules/rdpsd/bin/rdpsd --stop --config /data/adb/rdpsd/rdpsd.toml 2>/dev/null; pkill -TERM rdpsd 2>/dev/null; pkill -TERM rdps-helper 2>/dev/null; sleep 1; pkill -9 rdpsd 2>/dev/null; pkill -9 rdps-helper 2>/dev/null; rm -f /data/adb/rdpsd/rdpsd.log; mkdir -p /data/adb/modules/rdpsd/bin /data/adb/rdpsd && chmod 0700 /data/adb /data/adb/rdpsd"
 & $adb -s $serial push $rdpsdBin "/data/adb/modules/rdpsd/bin/rdpsd" | Out-Null
 & $adb -s $serial push $helperDex "/data/adb/modules/rdpsd/bin/rdps-helper.dex" | Out-Null
 & $adb -s $serial shell "chmod 0755 /data/adb/modules/rdpsd/bin/rdpsd && chmod 0644 /data/adb/modules/rdpsd/bin/rdps-helper.dex"

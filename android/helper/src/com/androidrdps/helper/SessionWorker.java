@@ -57,7 +57,7 @@ public final class SessionWorker {
     private long secondaryDownTime = 0L;
     private boolean hovering = false;
     private final long[] keyDownTimes = new long[320];
-    private boolean screenTurnedOff = false;
+    private volatile boolean screenTurnedOff = false;
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
     private int initialRotation = 0;
@@ -79,6 +79,37 @@ public final class SessionWorker {
         currentDisplay = DisplayCapture.queryDefaultDisplay();
         this.out = outStream;
         cursorOverlay = new CursorOverlay(currentDisplay.densityDpi, true);
+
+        // Register a JVM shutdown hook so SIGTERM (including Linux PR_SET_PDEATHSIG=SIGTERM if
+        // rdpsd dies unexpectedly) immediately removes the SurfaceFlinger cursor layer and
+        // restores physical display power & rotation in <1ms, preventing zombie cursor layers.
+        final CursorOverlay overlayForHook = cursorOverlay;
+        Thread shutdownHook = new Thread(() -> {
+            running.set(false);
+            try {
+                overlayForHook.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (screenTurnedOff) {
+                    DeviceStateHelper.setPhysicalDisplayPowerOff(false);
+                    screenTurnedOff = false;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                restoreRotationIfNeeded();
+            } catch (Throwable ignored) {
+            }
+            if (DeviceStateHelper.hasLoadedAndroidServers()) {
+                Runtime.getRuntime().halt(0);
+            }
+        }, "rdps-helper-shutdown");
+        try {
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+        } catch (Throwable ignored) {
+            shutdownHook = null;
+        }
 
         try {
             sendDisplayInfoEvent(currentDisplay);
@@ -115,18 +146,26 @@ public final class SessionWorker {
             }
         } finally {
             running.set(false);
-            // Restore physical display power & rotation FIRST before stopping MediaCodec
+            // Remove SurfaceFlinger cursor overlay VERY FIRST (<1ms) so no orphan layer can ever
+            // remain attached to `Accessibility Overlays` even on rapid disconnect or shutdown.
+            if (cursorOverlay != null) {
+                cursorOverlay.close();
+            }
+            cancelActiveTouchIfNeeded();
+            // Restore physical display power & rotation before stopping MediaCodec
             // (stopCapture can take ~200-500ms), ensuring clean state even under fast disconnect.
             if (screenTurnedOff) {
                 DeviceStateHelper.setPhysicalDisplayPowerOff(false);
                 screenTurnedOff = false;
             }
             restoreRotationIfNeeded();
-            cancelActiveTouchIfNeeded();
-            if (cursorOverlay != null) {
-                cursorOverlay.close();
-            }
             stopCapture();
+            if (shutdownHook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (Throwable ignored) {
+                }
+            }
             if (DeviceStateHelper.hasLoadedAndroidServers()) {
                 // Avoid Bionic C++ atexit destructor crash in libandroid_servers.so on Android 15/16.
                 Runtime.getRuntime().halt(0);
@@ -165,6 +204,12 @@ public final class SessionWorker {
             AvcEncoder.StreamingSession s = activeAvcSession;
             if (s != null) {
                 s.requestSyncFrame();
+            }
+        } else if ("set_bitrate".equals(cmd)) {
+            int bitrateKbps = extractJsonInt(json, "bitrate_kbps", 0);
+            AvcEncoder.StreamingSession s = activeAvcSession;
+            if (s != null && bitrateKbps >= 200) {
+                s.updateBitrate(bitrateKbps * 1000);
             }
         } else if ("start_rgba".equals(cmd)) {
             int w = extractJsonInt(json, "width", 576);

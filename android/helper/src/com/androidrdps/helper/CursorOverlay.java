@@ -324,6 +324,7 @@ public final class CursorOverlay implements AutoCloseable {
             try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
                 tx.setVisibility(cursorSc, false);
                 tx.reparent(cursorSc, null);
+                tryRemoveSurfaceControl(tx, cursorSc);
                 tx.apply();
             } catch (Throwable ignored) {
             }
@@ -332,13 +333,30 @@ public final class CursorOverlay implements AutoCloseable {
             } catch (Throwable ignored) {
             }
             cursorSc = null;
+            currentlyVisible = false;
         }
         if (parentShellRoot != null) {
+            try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+                tx.setVisibility(parentShellRoot, false);
+                tx.reparent(parentShellRoot, null);
+                tryRemoveSurfaceControl(tx, parentShellRoot);
+                tx.apply();
+            } catch (Throwable ignored) {
+            }
             try {
                 parentShellRoot.release();
             } catch (Throwable ignored) {
             }
             parentShellRoot = null;
+        }
+    }
+
+    private static void tryRemoveSurfaceControl(SurfaceControl.Transaction tx, SurfaceControl sc) {
+        try {
+            Method remove = SurfaceControl.Transaction.class.getDeclaredMethod("remove", SurfaceControl.class);
+            remove.setAccessible(true);
+            remove.invoke(tx, sc);
+        } catch (Throwable ignored) {
         }
     }
 

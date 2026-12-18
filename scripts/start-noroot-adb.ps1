@@ -33,7 +33,7 @@ $baseDir = "/data/local/tmp/rdpsd"
 $cfgPath = "$baseDir/rdpsd.toml"
 
 Write-Host "Deploying No-Root (UID 2000 shell) Android RDPS ($abi) to $baseDir..."
-& $adb @adbArgs shell "$baseDir/rdpsd --stop --config $cfgPath 2>/dev/null; pkill -9 rdpsd 2>/dev/null; mkdir -p $baseDir/tls && chmod 0700 $baseDir $baseDir/tls"
+& $adb @adbArgs shell "$baseDir/rdpsd --stop --config $cfgPath 2>/dev/null; pkill -TERM rdpsd 2>/dev/null; pkill -TERM rdps-helper 2>/dev/null; sleep 1; pkill -9 rdpsd 2>/dev/null; pkill -9 rdps-helper 2>/dev/null; mkdir -p $baseDir/tls && chmod 0700 $baseDir $baseDir/tls"
 & $adb @adbArgs push $rdpsdBin "$baseDir/rdpsd" | Out-Null
 & $adb @adbArgs push $helperDex "$baseDir/rdps-helper.dex" | Out-Null
 & $adb @adbArgs shell "chmod 0755 $baseDir/rdpsd && chmod 0644 $baseDir/rdps-helper.dex"
