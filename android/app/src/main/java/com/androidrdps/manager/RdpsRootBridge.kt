@@ -1,7 +1,9 @@
 package com.androidrdps.manager
 
+import android.content.Context
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.Inet4Address
@@ -32,6 +34,7 @@ data class RdpsStatusSnapshot(
     val tlsSha1: String = "",
     val localIpv4: String = "127.0.0.1",
     val controlChannel: String = "",
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_AVAILABLE,
     val rawError: String? = null,
 )
 
@@ -42,81 +45,128 @@ data class CmdResult(
 )
 
 object RdpsRootBridge {
-    private const val RDPSD_BIN = "/data/adb/modules/rdpsd/bin/rdpsd"
-    private const val RDPSD_CFG = "/data/adb/rdpsd/rdpsd.toml"
+    private const val MODULE_RDPSD_BIN = "/data/adb/modules/rdpsd/bin/rdpsd"
+    private const val MODULE_RDPSD_CFG = "/data/adb/rdpsd/rdpsd.toml"
+    private const val STANDALONE_DIR = "/data/local/tmp/rdpsd"
+    private const val STANDALONE_BIN = "$STANDALONE_DIR/rdpsd"
+    private const val STANDALONE_DEX = "$STANDALONE_DIR/rdps-helper.dex"
+    private const val STANDALONE_CFG = "$STANDALONE_DIR/rdpsd.toml"
     private const val LOCAL_RPC_HOST = "127.0.0.1"
     private const val LOCAL_RPC_PORT = 3390
 
-    fun fetchStatus(): RdpsStatusSnapshot {
+    fun fetchStatus(context: Context): RdpsStatusSnapshot {
         val localIp = detectLocalIpv4()
+        val shizuku = ShizukuBridge.queryStatus()
 
-        // Priority 1: Local loopback control RPC (works without Root on ADB/Shizuku/Emulator & Rooted devices).
+        // Priority 1: Local loopback control RPC (instant, works regardless of how rdpsd started).
         val rpc = callLocalRpc(JSONObject().put("op", "status"), readTimeoutMs = 3000)
         if (rpc != null && rpc.optBoolean("ok", false)) {
             val data = rpc.optJSONObject("data")
             if (data != null) {
-                return parseStatusJson(data, localIp, "本机控制通道 (免 Root)")
+                val ch = if (shizuku == ShizukuStatus.READY) "Shizuku 免 Root · 本机通道" else "本机控制通道 (免 Root)"
+                return parseStatusJson(data, localIp, ch, shizuku)
             }
         }
 
-        // Priority 2: Root `su` fallback (required when daemon is stopped or local RPC unreachable).
-        val res = runRoot("$RDPSD_BIN --status --json --config $RDPSD_CFG")
-        if (!res.ok || res.stdout.isBlank()) {
-            val errDetail = res.stderr.ifBlank { res.stdout.ifBlank { "rdpsd 未运行且无 Root 权限" } }
-            val friendly = if (errDetail.contains("Permission denied", ignoreCase = true)
-                || errDetail.contains("error=13")
-                || errDetail.contains("Cannot run program")
-            ) {
-                "服务未运行且未获 Root 权限。Root 机请在 KernelSU/SukiSU/APatch/Magisk 中授权；免 Root 机请通过 ADB 启动 rdpsd 后点右上角「刷新」。"
-            } else {
-                errDetail
+        // Priority 2: Shizuku UserService (zero-PC standalone non-root control even while stopped).
+        if (shizuku == ShizukuStatus.READY) {
+            val res = ShizukuBridge.execRdpsd(context, listOf("--status", "--json"))
+            if (res.ok && res.stdout.isNotBlank()) {
+                return try {
+                    parseStatusJson(JSONObject(res.stdout), localIp, "Shizuku (免 Root)", shizuku)
+                } catch (t: Throwable) {
+                    RdpsStatusSnapshot(localIpv4 = localIp, shizukuStatus = shizuku, rawError = t.message)
+                }
             }
             return RdpsStatusSnapshot(
                 localIpv4 = localIp,
-                rawError = friendly,
+                controlChannel = "Shizuku (免 Root)",
+                shizukuStatus = shizuku,
+                rawError = res.stderr.ifBlank { res.stdout.ifBlank { null } },
             )
         }
-        return try {
-            parseStatusJson(JSONObject(res.stdout), localIp, "Root (su)")
-        } catch (t: Throwable) {
-            RdpsStatusSnapshot(localIpv4 = localIp, rawError = t.message)
+
+        // Priority 3: Root `su` (Magisk / KernelSU / SukiSU / APatch — supports module OR standalone APK).
+        val rootStatus = runRootRdpsd(context, "--status --json")
+        if (rootStatus.ok && rootStatus.stdout.isNotBlank()) {
+            return try {
+                parseStatusJson(JSONObject(rootStatus.stdout), localIp, "Root (su)", shizuku)
+            } catch (t: Throwable) {
+                RdpsStatusSnapshot(localIpv4 = localIp, shizukuStatus = shizuku, rawError = t.message)
+            }
         }
+
+        // If Shizuku is running and just waiting for 1-tap user authorization, let the Hero card
+        // present the clean "授权 Shizuku" CTA without an alarming error banner.
+        if (shizuku == ShizukuStatus.NEED_PERMISSION) {
+            return RdpsStatusSnapshot(
+                localIpv4 = localIp,
+                controlChannel = "等待 Shizuku 授权",
+                shizukuStatus = shizuku,
+                rawError = null,
+            )
+        }
+
+        return RdpsStatusSnapshot(
+            localIpv4 = localIp,
+            shizukuStatus = shizuku,
+            rawError = "服务未运行。免 Root 手机请先在 Shizuku 中启动服务后回到本应用一键开启；Root 手机请在 KernelSU / SukiSU / APatch / Magisk 中授予本应用权限。",
+        )
     }
 
-    fun startDaemon(): CmdResult {
-        // If already reachable via local RPC, report running cleanly.
-        val rpc = callLocalRpc(JSONObject().put("op", "status"), readTimeoutMs = 1500)
+    fun startDaemon(context: Context): CmdResult {
+        val rpc = callLocalRpc(JSONObject().put("op", "status"), readTimeoutMs = 1200)
         if (rpc != null && rpc.optBoolean("ok", false)) {
             return CmdResult(true, "rdpsd 已在运行中", "")
         }
-        val res = runRoot("$RDPSD_BIN --daemon --config $RDPSD_CFG")
-        if (!res.ok) {
-            return CmdResult(
-                false,
-                res.stdout,
-                "免 Root 无法冷启动后台进程；请通过 ADB 运行 scripts\\start-noroot-adb.ps1 启动，或在 Root 管理器中授予本应用权限。",
-            )
+
+        val shizuku = ShizukuBridge.queryStatus()
+        if (shizuku == ShizukuStatus.READY) {
+            val res = ShizukuBridge.execRdpsd(context, listOf("--daemon"))
+            if (res.ok) {
+                Thread.sleep(250)
+            }
+            return res
         }
-        return res
+
+        val rootRes = runRootRdpsd(context, "--daemon")
+        if (rootRes.ok) {
+            Thread.sleep(250)
+            return rootRes
+        }
+
+        val hint = when (shizuku) {
+            ShizukuStatus.NEED_PERMISSION -> "请先点击「授权 Shizuku」允许免 Root 权限"
+            ShizukuStatus.NOT_AVAILABLE -> "未检测到运行中的 Shizuku 或 Root 权限，请先启动 Shizuku 后再点启动服务"
+            ShizukuStatus.READY -> rootRes.stderr
+        }
+        return CmdResult(false, rootRes.stdout, hint)
     }
 
-    fun stopDaemon(): CmdResult {
+    fun stopDaemon(context: Context): CmdResult {
         val rpc = callLocalRpc(JSONObject().put("op", "stop"), readTimeoutMs = 3000)
         if (rpc != null) {
+            Thread.sleep(300)
             return rpcToCmdResult(rpc)
         }
-        return runRoot("$RDPSD_BIN --stop --config $RDPSD_CFG")
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            return ShizukuBridge.execRdpsd(context, listOf("--stop"))
+        }
+        return runRootRdpsd(context, "--stop")
     }
 
-    fun reloadDaemon(): CmdResult {
+    fun reloadDaemon(context: Context): CmdResult {
         val rpc = callLocalRpc(JSONObject().put("op", "reload"), readTimeoutMs = 3000)
         if (rpc != null) {
             return rpcToCmdResult(rpc)
         }
-        return runRoot("$RDPSD_BIN --reload --config $RDPSD_CFG")
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            return ShizukuBridge.execRdpsd(context, listOf("--reload"))
+        }
+        return runRootRdpsd(context, "--reload")
     }
 
-    fun runProbe(): CmdResult {
+    fun runProbe(context: Context): CmdResult {
         val rpc = callLocalRpc(JSONObject().put("op", "probe"), readTimeoutMs = 15000)
         if (rpc != null) {
             val ok = rpc.optBoolean("ok", false)
@@ -124,10 +174,13 @@ object RdpsRootBridge {
             val err = rpc.optString("error", "")
             return CmdResult(ok, out, err)
         }
-        return runRoot("$RDPSD_BIN --probe --allow-sw --config $RDPSD_CFG")
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            return ShizukuBridge.execRdpsd(context, listOf("--probe", "--allow-sw"))
+        }
+        return runRootRdpsd(context, "--probe --allow-sw")
     }
 
-    fun setPassword(username: String, password: String): CmdResult {
+    fun setPassword(context: Context, username: String, password: String): CmdResult {
         val req = JSONObject()
             .put("op", "set_password")
             .put("username", username.trim())
@@ -136,14 +189,31 @@ object RdpsRootBridge {
         if (rpc != null) {
             return rpcToCmdResult(rpc)
         }
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            val res = ShizukuBridge.execRdpsd(
+                context,
+                listOf("--set-password", "--user", username.trim()),
+                stdinText = "$password\n",
+            )
+            if (res.ok) {
+                ShizukuBridge.execRdpsd(context, listOf("--reload"))
+            }
+            return res
+        }
         val safeUser = shellSingleQuote(username.trim())
-        return runRoot(
-            "$RDPSD_BIN --set-password --user $safeUser --config $RDPSD_CFG",
+        val res = runRootRdpsd(
+            context,
+            "--set-password --user $safeUser",
             stdinText = "$password\n",
         )
+        if (res.ok) {
+            runRootRdpsd(context, "--reload")
+        }
+        return res
     }
 
     fun saveSettings(
+        context: Context,
         canvasMode: String,
         androidCursor: Boolean,
         clientCursor: Boolean,
@@ -160,6 +230,8 @@ object RdpsRootBridge {
     ): CmdResult {
         val safeFps = if (fps == 0) 0 else fps.coerceIn(1, 120)
         val safeBitrate = if (bitrateKbps == 0) 0 else bitrateKbps.coerceIn(200, 100000)
+        val safePort = port.coerceIn(1, 65535)
+
         val req = JSONObject()
             .put("op", "set_config")
             .put("canvas_mode", canvasMode)
@@ -167,7 +239,7 @@ object RdpsRootBridge {
             .put("client_cursor", clientCursor)
             .put("turn_screen_off", turnScreenOff)
             .put("autostart", autostart)
-            .put("port", port.coerceIn(1, 65535))
+            .put("port", safePort)
             .put("fps", safeFps)
             .put("bitrate_kbps", safeBitrate)
             .put("input_backend", inputBackend)
@@ -180,15 +252,36 @@ object RdpsRootBridge {
             return rpcToCmdResult(rpc)
         }
 
-        val cmd = buildString {
-            append(RDPSD_BIN)
-            append(" --config ").append(RDPSD_CFG)
-            append(" --set-canvas-mode ").append(shellSingleQuote(canvasMode))
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            val args = listOf(
+                "--set-canvas-mode", canvasMode,
+                "--set-android-cursor", androidCursor.toString(),
+                "--set-client-cursor", clientCursor.toString(),
+                "--set-turn-screen-off", turnScreenOff.toString(),
+                "--set-autostart", autostart.toString(),
+                "--set-port", safePort.toString(),
+                "--set-fps", safeFps.toString(),
+                "--set-bitrate", safeBitrate.toString(),
+                "--set-input-backend", inputBackend,
+                "--set-shortcut-back", shortcutBack,
+                "--set-shortcut-home", shortcutHome,
+                "--set-shortcut-recents", shortcutRecents,
+                "--set-rotation-shortcut", rotationShortcut,
+            )
+            val saveRes = ShizukuBridge.execRdpsd(context, args)
+            if (saveRes.ok) {
+                ShizukuBridge.execRdpsd(context, listOf("--reload"))
+            }
+            return saveRes
+        }
+
+        val argLine = buildString {
+            append("--set-canvas-mode ").append(shellSingleQuote(canvasMode))
             append(" --set-android-cursor ").append(androidCursor)
             append(" --set-client-cursor ").append(clientCursor)
             append(" --set-turn-screen-off ").append(turnScreenOff)
             append(" --set-autostart ").append(autostart)
-            append(" --set-port ").append(port.coerceIn(1, 65535))
+            append(" --set-port ").append(safePort)
             append(" --set-fps ").append(safeFps)
             append(" --set-bitrate ").append(safeBitrate)
             append(" --set-input-backend ").append(shellSingleQuote(inputBackend))
@@ -197,33 +290,85 @@ object RdpsRootBridge {
             append(" --set-shortcut-recents ").append(shellSingleQuote(shortcutRecents))
             append(" --set-rotation-shortcut ").append(shellSingleQuote(rotationShortcut))
         }
-        val saveRes = runRoot(cmd)
+        val saveRes = runRootRdpsd(context, argLine)
         if (!saveRes.ok) return saveRes
-        runRoot("$RDPSD_BIN --reload --config $RDPSD_CFG")
+        runRootRdpsd(context, "--reload")
         return saveRes
     }
 
-    fun exportProfiles(hostIp: String): CmdResult {
+    fun exportProfiles(context: Context, hostIp: String): CmdResult {
+        val host = hostIp.ifBlank { "127.0.0.1" }
         val req = JSONObject()
             .put("op", "export_profiles")
-            .put("host", hostIp.ifBlank { "127.0.0.1" })
+            .put("host", host)
         val rpc = callLocalRpc(req, readTimeoutMs = 4000)
         if (rpc != null) {
             return rpcToCmdResult(rpc)
         }
         val rdpPath = "/sdcard/Download/android-rdps.rdp"
         val cerPath = "/sdcard/Download/android-rdps.cer"
-        val host = shellSingleQuote(hostIp.ifBlank { "127.0.0.1" })
-        return runRoot(
-            "$RDPSD_BIN --export-rdp $rdpPath --export-rdp-host $host --config $RDPSD_CFG && " +
-                "$RDPSD_BIN --export-cert $cerPath --config $RDPSD_CFG"
-        )
+        if (ShizukuBridge.queryStatus() == ShizukuStatus.READY) {
+            val r1 = ShizukuBridge.execRdpsd(context, listOf("--export-rdp", rdpPath, "--export-rdp-host", host))
+            if (!r1.ok) return r1
+            return ShizukuBridge.execRdpsd(context, listOf("--export-cert", cerPath))
+        }
+        val safeHost = shellSingleQuote(host)
+        val r1 = runRootRdpsd(context, "--export-rdp $rdpPath --export-rdp-host $safeHost")
+        if (!r1.ok) return r1
+        return runRootRdpsd(context, "--export-cert $cerPath")
+    }
+
+    /**
+     * Runs `rdpsd` under Root `su`, preferring the flashed Root module (`/data/adb/modules/rdpsd`)
+     * when present and seamlessly falling back to the APK's bundled `librdpsd.so` + `rdps-helper.dex`
+     * staged into `/data/local/tmp/rdpsd/` when only the standalone APK is installed.
+     */
+    private fun runRootRdpsd(
+        context: Context,
+        argsLine: String,
+        stdinText: String? = null,
+    ): CmdResult {
+        val bundledBin = ShizukuBridge.resolveBundledRdpsdPath(context)
+        val cachedDexFile = extractAssetDexToCache(context)
+
+        val setupAndExec = buildString {
+            append("if [ -x ").append(MODULE_RDPSD_BIN).append(" ]; then ")
+            append(MODULE_RDPSD_BIN).append(" --config ").append(MODULE_RDPSD_CFG).append(" ").append(argsLine)
+            append("; else ")
+            append("mkdir -p ").append(STANDALONE_DIR).append("/tls && chmod 0700 ").append(STANDALONE_DIR).append(" ").append(STANDALONE_DIR).append("/tls; ")
+            if (!bundledBin.isNullOrBlank()) {
+                val safeBin = shellSingleQuote(bundledBin)
+                append("if [ ! -x ").append(STANDALONE_BIN).append(" ] || [ ").append(safeBin).append(" -nt ").append(STANDALONE_BIN).append(" ]; then ")
+                append("cp -f ").append(safeBin).append(" ").append(STANDALONE_BIN).append(".tmp && chmod 0755 ").append(STANDALONE_BIN).append(".tmp && mv -f ").append(STANDALONE_BIN).append(".tmp ").append(STANDALONE_BIN).append("; fi; ")
+            }
+            if (cachedDexFile != null) {
+                val safeDex = shellSingleQuote(cachedDexFile.absolutePath)
+                append("cp -f ").append(safeDex).append(" ").append(STANDALONE_DEX).append(".tmp && chmod 0644 ").append(STANDALONE_DEX).append(".tmp && mv -f ").append(STANDALONE_DEX).append(".tmp ").append(STANDALONE_DEX).append("; ")
+            }
+            append(STANDALONE_BIN).append(" --config ").append(STANDALONE_CFG).append(" --helper-dex ").append(STANDALONE_DEX).append(" ").append(argsLine)
+            append("; fi")
+        }
+        return runRoot(setupAndExec, stdinText)
+    }
+
+    private fun extractAssetDexToCache(context: Context): File? {
+        return try {
+            val bytes = ShizukuBridge.loadBundledHelperDex(context) ?: return null
+            val out = File(context.cacheDir, "rdps-helper.dex")
+            if (!out.exists() || out.length().toInt() != bytes.size) {
+                out.writeBytes(bytes)
+            }
+            out
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun parseStatusJson(
         j: JSONObject,
         localIp: String,
         channel: String,
+        shizuku: ShizukuStatus,
     ): RdpsStatusSnapshot {
         return RdpsStatusSnapshot(
             running = j.optBoolean("running", false),
@@ -237,8 +382,8 @@ object RdpsRootBridge {
             androidCursor = j.optBoolean("android_cursor", true),
             clientCursor = j.optBoolean("client_cursor", true),
             turnScreenOff = j.optBoolean("turn_screen_off", false),
-            fps = j.optInt("fps", 30),
-            bitrateKbps = j.optInt("bitrate_kbps", 16000),
+            fps = j.optInt("fps", 0),
+            bitrateKbps = j.optInt("bitrate_kbps", 0),
             inputBackend = j.optString("input_backend", "auto"),
             shortcutBack = j.optString("shortcut_back", "Esc|Alt+Left|F1"),
             shortcutHome = j.optString("shortcut_home", "Win|Ctrl+Alt+H|Alt+Home|F2"),
@@ -248,6 +393,7 @@ object RdpsRootBridge {
             tlsSha1 = if (j.isNull("sha1_fingerprint")) "" else j.optString("sha1_fingerprint", ""),
             localIpv4 = localIp,
             controlChannel = channel,
+            shizukuStatus = shizuku,
         )
     }
 
@@ -279,7 +425,6 @@ object RdpsRootBridge {
     }
 
     private fun runRoot(command: String, stdinText: String? = null): CmdResult {
-        // Support Magisk, KernelSU, KernelSU Next, SukiSU, APatch (`su -c`), plus AOSP userdebug (`su 0 sh -c`).
         val candidates = listOf(
             listOf("su", "-c", command),
             listOf("/data/adb/ksu/bin/su", "-c", command),

@@ -52,3 +52,9 @@ rdps-gfx = { path = "crates/rdps-gfx" }
 rdps-input = { path = "crates/rdps-input" }
 rdps-video = { path = "crates/rdps-video" }
 rdps-server = { path = "crates/rdps-server" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+opt-level = "s"

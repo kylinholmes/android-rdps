@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.androidrdps.manager.RdpsStatusSnapshot
+import com.androidrdps.manager.ShizukuStatus
 
 private enum class HomeQuickPicker {
     FPS,
@@ -74,10 +75,12 @@ private enum class HomeQuickPicker {
 @Composable
 fun HomeScreen(
     status: RdpsStatusSnapshot,
+    isRefreshing: Boolean,
     busy: Boolean,
     bottomPadding: Dp,
     onRefresh: () -> Unit,
     onStart: () -> Unit,
+    onRequestShizuku: () -> Unit,
     onReload: () -> Unit,
     onStop: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
@@ -153,7 +156,7 @@ fun HomeScreen(
         )
 
         PullToRefreshBox(
-            isRefreshing = busy,
+            isRefreshing = isRefreshing,
             onRefresh = onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -176,6 +179,7 @@ fun HomeScreen(
                         status = status,
                         busy = busy,
                         onStart = onStart,
+                        onRequestShizuku = onRequestShizuku,
                     )
                 }
 
@@ -469,9 +473,16 @@ private fun InactiveHeroStatusCard(
     status: RdpsStatusSnapshot,
     busy: Boolean,
     onStart: () -> Unit,
+    onRequestShizuku: () -> Unit,
 ) {
     val outlineColor = MaterialTheme.colorScheme.outline
-    val accentColor = MaterialTheme.colorScheme.error
+    val needShizukuPerm = status.shizukuStatus == ShizukuStatus.NEED_PERMISSION
+    val shizukuReady = status.shizukuStatus == ShizukuStatus.READY
+    val accentColor = when {
+        shizukuReady -> MaterialTheme.colorScheme.primary
+        needShizukuPerm -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.error
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -491,13 +502,17 @@ private fun InactiveHeroStatusCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Warning,
+                    imageVector = if (shizukuReady || needShizukuPerm) Icons.Rounded.Security else Icons.Rounded.Warning,
                     contentDescription = null,
                     tint = accentColor,
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "RDP 服务尚未启动",
+                    text = when {
+                        shizukuReady -> "Shizuku 免 Root 已就绪"
+                        needShizukuPerm -> "检测到 Shizuku，点击下方授权即可免 Root 启动"
+                        else -> "RDP 服务尚未启动"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = accentColor,
                 )
@@ -514,9 +529,16 @@ private fun InactiveHeroStatusCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Button(enabled = !busy, onClick = onStart) {
-                    Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
-                    Text("启动服务", modifier = Modifier.padding(start = 4.dp))
+                if (needShizukuPerm) {
+                    Button(enabled = !busy, onClick = onRequestShizuku) {
+                        Icon(Icons.Rounded.Security, null, modifier = Modifier.size(18.dp))
+                        Text("授权 Shizuku", modifier = Modifier.padding(start = 4.dp))
+                    }
+                } else {
+                    Button(enabled = !busy, onClick = onStart) {
+                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                        Text("启动服务", modifier = Modifier.padding(start = 4.dp))
+                    }
                 }
                 Text(
                     text = "${status.localIpv4}:${status.port}",

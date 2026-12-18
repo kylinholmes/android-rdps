@@ -153,7 +153,10 @@ impl Default for RdpsConfig {
 impl RdpsConfig {
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
-            let cfg = Self::default();
+            let mut cfg = Self::default();
+            let tls_dir = Self::runtime_dir(path).join("tls");
+            cfg.tls_cert = tls_dir.join("cert.pem");
+            cfg.tls_key = tls_dir.join("key.pem");
             cfg.validate()?;
             return Ok(cfg);
         }
@@ -322,5 +325,19 @@ mod tests {
         let redacted = cfg.redacted_toml().unwrap();
         assert!(!redacted.contains(&hash));
         assert!(redacted.contains("<redacted-configured>"));
+    }
+
+    #[test]
+    fn non_existent_custom_path_derives_relative_tls_paths() {
+        let missing = Path::new("/data/local/tmp/rdpsd/nonexistent-rdpsd.toml");
+        let cfg = RdpsConfig::load_or_default(missing).unwrap();
+        assert_eq!(
+            cfg.tls_cert,
+            PathBuf::from("/data/local/tmp/rdpsd/tls/cert.pem")
+        );
+        assert_eq!(
+            cfg.tls_key,
+            PathBuf::from("/data/local/tmp/rdpsd/tls/key.pem")
+        );
     }
 }

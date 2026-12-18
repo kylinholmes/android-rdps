@@ -3,6 +3,7 @@ package com.androidrdps.manager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,8 +57,10 @@ import com.androidrdps.manager.ui.NavTab
 import com.androidrdps.manager.ui.RdpsExpressiveTheme
 import com.androidrdps.manager.ui.SettingsScreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,10 +90,12 @@ private fun RdpsAppShell() {
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf(RdpsStatusSnapshot()) }
-    var busy by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var serviceBusy by remember { mutableStateOf(false) }
     var probeOutput by remember { mutableStateOf<String?>(null) }
     var showPasswordDialog by remember { mutableStateOf(false) }
     var editDialog by remember { mutableStateOf<EditDialogState?>(null) }
+    val pendingConfigChannel = remember { Channel<RdpsStatusSnapshot>(Channel.CONFLATED) }
 
     val tabs = remember {
         listOf(
@@ -98,21 +104,28 @@ private fun RdpsAppShell() {
         )
     }
 
-    fun refresh() {
+    fun showNotice(msg: String) {
         scope.launch {
-            busy = true
-            status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus() }
-            busy = false
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(msg)
         }
     }
 
-    fun applyConfigUpdate(transform: RdpsStatusSnapshot.() -> RdpsStatusSnapshot) {
-        val next = status.transform()
-        status = next
+    fun refresh(showPullIndicator: Boolean = false) {
         scope.launch {
-            busy = true
+            if (showPullIndicator) isRefreshing = true
+            status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus(context) }
+            if (showPullIndicator) isRefreshing = false
+        }
+    }
+
+    // Coalesced background config writer: switches & enum tiles respond in 0ms without blocking
+    // UI input or triggering pull-to-refresh spinners; rapid multi-taps coalesce cleanly.
+    LaunchedEffect(Unit) {
+        for (next in pendingConfigChannel) {
             val res = withContext(Dispatchers.IO) {
                 RdpsRootBridge.saveSettings(
+                    context = context,
                     canvasMode = next.canvasMode,
                     androidCursor = next.androidCursor,
                     clientCursor = next.clientCursor,
@@ -128,29 +141,63 @@ private fun RdpsAppShell() {
                     rotationShortcut = next.rotationShortcut,
                 )
             }
-            status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus() }
-            busy = false
-            snackbar.showSnackbar(
-                if (res.ok) "配置已保存并热重载" else res.stderr.ifBlank { res.stdout.ifBlank { "保存失败" } }
-            )
+            if (!res.ok) {
+                status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus(context) }
+                showNotice(res.stderr.ifBlank { res.stdout.ifBlank { "保存失败" } })
+            }
         }
+    }
+
+    fun applyConfigUpdate(transform: RdpsStatusSnapshot.() -> RdpsStatusSnapshot) {
+        val next = status.transform()
+        status = next
+        pendingConfigChannel.trySend(next)
     }
 
     fun copyToClipboard(label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-        scope.launch { snackbar.showSnackbar("已复制 $label") }
+        showNotice("已复制 $label")
     }
 
     fun runAction(successMsg: String, block: () -> CmdResult) {
         scope.launch {
-            busy = true
+            serviceBusy = true
             val res = withContext(Dispatchers.IO) { block() }
-            status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus() }
-            busy = false
-            snackbar.showSnackbar(
+            status = withContext(Dispatchers.IO) { RdpsRootBridge.fetchStatus(context) }
+            serviceBusy = false
+            showNotice(
                 if (res.ok) successMsg else res.stderr.ifBlank { res.stdout.ifBlank { "操作失败" } }
             )
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val permListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == ShizukuBridge.PERMISSION_REQUEST_CODE) {
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    scope.launch { snackbar.showSnackbar("Shizuku 授权成功，可直接启动服务") }
+                } else {
+                    scope.launch { snackbar.showSnackbar("未授予 Shizuku 权限") }
+                }
+                refresh()
+            }
+        }
+        val binderReceived = Shizuku.OnBinderReceivedListener { refresh() }
+        val binderDead = Shizuku.OnBinderDeadListener { refresh() }
+        try {
+            Shizuku.addRequestPermissionResultListener(permListener)
+            Shizuku.addBinderReceivedListenerSticky(binderReceived)
+            Shizuku.addBinderDeadListener(binderDead)
+        } catch (_: Throwable) {
+        }
+        onDispose {
+            try {
+                Shizuku.removeRequestPermissionResultListener(permListener)
+                Shizuku.removeBinderReceivedListener(binderReceived)
+                Shizuku.removeBinderDeadListener(binderDead)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -172,12 +219,18 @@ private fun RdpsAppShell() {
                 when (tab) {
                     0 -> HomeScreen(
                         status = status,
-                        busy = busy,
+                        isRefreshing = isRefreshing,
+                        busy = serviceBusy,
                         bottomPadding = bottomClearance,
-                        onRefresh = { refresh() },
-                        onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon() } },
-                        onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },
-                        onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon() } },
+                        onRefresh = { refresh(showPullIndicator = true) },
+                        onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon(context) } },
+                        onRequestShizuku = {
+                            if (!ShizukuBridge.requestPermission()) {
+                                showNotice("请先启动 Shizuku 服务")
+                            }
+                        },
+                        onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon(context) } },
+                        onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon(context) } },
                         onCopyText = ::copyToClipboard,
                         onUpdateConfig = ::applyConfigUpdate,
                         onOpenPasswordDialog = { showPasswordDialog = true },
@@ -185,26 +238,26 @@ private fun RdpsAppShell() {
 
                     else -> SettingsScreen(
                         status = status,
-                        busy = busy,
+                        busy = serviceBusy,
                         bottomPadding = bottomClearance,
                         onOpenPasswordDialog = { showPasswordDialog = true },
                         onExport = {
                             runAction("已导出至 Download/android-rdps.rdp & .cer") {
-                                RdpsRootBridge.exportProfiles(status.localIpv4)
+                                RdpsRootBridge.exportProfiles(context, status.localIpv4)
                             }
                         },
                         onUpdateConfig = ::applyConfigUpdate,
                         onEditCustomPort = { current, onConfirm ->
                             editDialog = EditDialogState("自定义监听端口", current, "范围 1 – 65535，默认 3389", true, onConfirm)
                         },
-                        onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon() } },
-                        onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },
-                        onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon() } },
+                        onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon(context) } },
+                        onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon(context) } },
+                        onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon(context) } },
                         onProbe = {
                             scope.launch {
-                                busy = true
-                                val r = withContext(Dispatchers.IO) { RdpsRootBridge.runProbe() }
-                                busy = false
+                                serviceBusy = true
+                                val r = withContext(Dispatchers.IO) { RdpsRootBridge.runProbe(context) }
+                                serviceBusy = false
                                 probeOutput = (r.stdout + "\n" + r.stderr).trim()
                             }
                         },
@@ -249,11 +302,11 @@ private fun RdpsAppShell() {
             },
             confirmButton = {
                 Button(
-                    enabled = userInput.isNotBlank() && passInput.length >= 8 && !busy,
+                    enabled = userInput.isNotBlank() && passInput.length >= 8 && !serviceBusy,
                     onClick = {
                         showPasswordDialog = false
                         runAction("凭据已更新并热重载") {
-                            RdpsRootBridge.setPassword(userInput, passInput)
+                            RdpsRootBridge.setPassword(context, userInput, passInput)
                         }
                     },
                 ) { Text("保存") }

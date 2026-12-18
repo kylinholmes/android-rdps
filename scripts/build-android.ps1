@@ -59,16 +59,26 @@ try {
         Write-Host "Packaged $dstBin ($mb MB)"
     }
 
-    # 3. Build Kotlin companion app (rdps-manager.apk)
+    # 3. Build self-contained Kotlin companion app (rdps-manager.apk)
+    #    Embeds stripped rdpsd (jniLibs/<abi>/librdpsd.so) and rdps-helper.dex (assets/) so
+    #    Shizuku (non-root) and standalone Root installs work with zero external PC scripts.
     $apkDst = Join-Path $outRoot "rdps-manager.apk"
     $appDir = Join-Path $repoRoot "android\app"
     if (-not $SkipApk -and (Test-Path (Join-Path $appDir "build.gradle.kts"))) {
+        $jniArm64 = Join-Path $appDir "src\main\jniLibs\arm64-v8a"
+        $jniX64 = Join-Path $appDir "src\main\jniLibs\x86_64"
+        $assetsDir = Join-Path $appDir "src\main\assets"
+        New-Item -ItemType Directory -Force -Path $jniArm64, $jniX64, $assetsDir | Out-Null
+        Copy-Item -Force (Join-Path $outRoot "arm64-v8a\rdpsd") (Join-Path $jniArm64 "librdpsd.so")
+        Copy-Item -Force (Join-Path $outRoot "x86_64\rdpsd") (Join-Path $jniX64 "librdpsd.so")
+        Copy-Item -Force (Join-Path $outRoot "rdps-helper.dex") (Join-Path $assetsDir "rdps-helper.dex")
+
         if (-not $env:JAVA_HOME -and (Test-Path "D:\Tools\jdk-21.0.12.1+1")) {
             $env:JAVA_HOME = "D:\Tools\jdk-21.0.12.1+1"
         }
         $env:ANDROID_HOME = $sdkRoot
         $env:ANDROID_SDK_ROOT = $sdkRoot
-        Write-Host "Building rdps-manager.apk via Gradle..."
+        Write-Host "Building self-contained rdps-manager.apk (with Shizuku + embedded rdpsd) via Gradle..."
         Push-Location $appDir
         try {
             gradle --no-daemon assembleRelease

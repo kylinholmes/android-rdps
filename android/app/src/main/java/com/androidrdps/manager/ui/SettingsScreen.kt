@@ -169,7 +169,7 @@ fun SettingsScreen(
                         SegmentedActionRow(
                             icon = Icons.Rounded.PlayArrow,
                             title = "启动守护进程",
-                            subtitle = if (status.running) "服务正在运行 (PID ${status.pid ?: "-"})" else "通过 Root 拉起后台 rdpsd",
+                            subtitle = if (status.running) "服务正在运行 (PID ${status.pid ?: "-"})" else "通过 Shizuku 或 Root 拉起后台 rdpsd",
                             enabled = !busy,
                             onClick = onStart,
                         )
@@ -219,7 +219,7 @@ fun SettingsScreen(
                     SpecRow("控制通道", status.controlChannel.ifBlank { "未连接" }),
                     SpecRow("应用版本", "Android RDPS Manager v0.1.0"),
                     SpecRow("协议与视频管线", "RDP 10.7 · CredSSP/NTLMv2 · GPU Surface → AVC420"),
-                    SpecRow("运行模式兼容", "Root (KernelSU / SukiSU / APatch / Magisk) & 免 Root ADB"),
+                    SpecRow("运行模式兼容", "Shizuku 免 Root · Root (KernelSU / SukiSU / APatch / Magisk)"),
                 )
             )
 

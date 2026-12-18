@@ -10,6 +10,8 @@ local.properties
 *.dex
 *.class
 *.jar
+android/app/src/main/jniLibs/
+android/app/src/main/assets/rdps-helper.dex
 
 # IDE / OS
 .idea/
