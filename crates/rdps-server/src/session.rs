@@ -16,14 +16,14 @@ use ironrdp_server::{
     RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerError,
     ServerErrorExt as _, ServerResult,
 };
-use rdps_common::{CanvasMode, RdpsConfig, SingleClientPolicy};
+use rdps_common::{CanvasMode, InputBackendPolicy, RdpsConfig, SingleClientPolicy};
 use rdps_gfx::{
     FrameDecision, GopBackpressureGate, ViewportLayout, compute_surfaceflinger_projection,
     fit_aligned_canvas,
 };
 use rdps_input::{
     ANDROID_KEYCODE_BACK, InterceptedShortcut, ModifierState, PressedKeyTracker, ScancodeKey,
-    ShortcutBindings, map_client_pointer, scancode_to_android_keycode,
+    ShortcutBindings, UinputDevice, map_client_pointer, scancode_to_android_keycode,
 };
 use rdps_video::{
     AvcFramePacket, DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge,
@@ -57,6 +57,7 @@ pub struct LiveReloadHandle {
     server_handle: RdpServerHandle,
     shared: Arc<Mutex<ActiveSessionState>>,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
+    screen_off_tx: Arc<watch::Sender<bool>>,
 }
 
 impl LiveReloadHandle {
@@ -69,6 +70,8 @@ impl LiveReloadHandle {
             st.android_cursor = cfg.android_cursor;
             st.client_cursor = cfg.client_cursor;
             st.mouse_back_button = cfg.mouse_back_button;
+            st.turn_screen_off = cfg.turn_screen_off;
+            st.input_backend = cfg.input_backend;
             st.canvas_mode = cfg.canvas_mode;
             st.fps = cfg.fps.clamp(1, 120);
             st.bitrate_kbps = cfg.bitrate_kbps.clamp(200, 100_000);
@@ -77,6 +80,7 @@ impl LiveReloadHandle {
             st.allow_software_encoder = cfg.allow_software_encoder;
         }
         let _ = self.cursor_tx.send((cfg.android_cursor, cfg.client_cursor));
+        let _ = self.screen_off_tx.send(cfg.turn_screen_off);
 
         if cfg.is_credentials_configured() {
             let strict_domain = cfg
@@ -122,6 +126,8 @@ pub fn build_rdp_server(
     let shortcuts = parse_shortcuts_from_config(cfg)?;
     let (cursor_tx, _) = watch::channel((cfg.android_cursor, cfg.client_cursor));
     let cursor_tx = Arc::new(cursor_tx);
+    let (screen_off_tx, _) = watch::channel(cfg.turn_screen_off);
+    let screen_off_tx = Arc::new(screen_off_tx);
     let (layout_tx, _) = watch::channel::<Option<DesktopSize>>(None);
     let (redraw_tx, _) = watch::channel::<u64>(0);
     let shared = Arc::new(Mutex::new(ActiveSessionState {
@@ -129,6 +135,8 @@ pub fn build_rdp_server(
         android_cursor: cfg.android_cursor,
         client_cursor: cfg.client_cursor,
         mouse_back_button: cfg.mouse_back_button,
+        turn_screen_off: cfg.turn_screen_off,
+        input_backend: cfg.input_backend,
         canvas_mode: cfg.canvas_mode,
         fps: cfg.fps.clamp(1, 120),
         bitrate_kbps: cfg.bitrate_kbps.clamp(200, 100_000),
@@ -194,6 +202,7 @@ pub fn build_rdp_server(
             source,
             egfx_hub: egfx_hub.clone(),
             cursor_tx: cursor_tx.clone(),
+            screen_off_tx: screen_off_tx.clone(),
             layout_tx: Arc::new(layout_tx),
             redraw_tx: Arc::new(redraw_tx),
             client_max_bounds: DesktopSize {
@@ -238,6 +247,7 @@ pub fn build_rdp_server(
         server_handle: server.handle().clone(),
         shared,
         cursor_tx,
+        screen_off_tx,
     };
 
     Ok((server, reload_handle))
@@ -248,6 +258,8 @@ struct ActiveSessionState {
     android_cursor: bool,
     client_cursor: bool,
     mouse_back_button: bool,
+    turn_screen_off: bool,
+    input_backend: InputBackendPolicy,
     canvas_mode: CanvasMode,
     fps: u32,
     bitrate_kbps: u32,
@@ -257,6 +269,7 @@ struct ActiveSessionState {
     viewport: Option<ViewportLayout>,
     display_info: Option<DisplayInfoSnapshot>,
     input_tx: Option<InputCommandSender>,
+    uinput: Option<UinputDevice>,
     pressed_keys: PressedKeyTracker,
     mouse_x: u16,
     mouse_y: u16,
@@ -278,6 +291,8 @@ impl Default for ActiveSessionState {
             android_cursor: true,
             client_cursor: true,
             mouse_back_button: true,
+            turn_screen_off: false,
+            input_backend: InputBackendPolicy::Auto,
             canvas_mode: CanvasMode::Client,
             fps: 30,
             bitrate_kbps: 8000,
@@ -287,6 +302,7 @@ impl Default for ActiveSessionState {
             viewport: None,
             display_info: None,
             input_tx: None,
+            uinput: None,
             pressed_keys: PressedKeyTracker::new(),
             mouse_x: 0,
             mouse_y: 0,
@@ -387,6 +403,7 @@ impl ActiveSessionState {
         self.viewport = None;
         self.display_info = None;
         self.input_tx = None;
+        self.uinput = None;
     }
 }
 
@@ -465,6 +482,7 @@ struct AndroidRdpDisplay {
     source: SessionSourceConfig,
     egfx_hub: EgfxSignalHub,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
+    screen_off_tx: Arc<watch::Sender<bool>>,
     layout_tx: Arc<watch::Sender<Option<DesktopSize>>>,
     redraw_tx: Arc<watch::Sender<u64>>,
     client_max_bounds: DesktopSize,
@@ -582,11 +600,15 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let _ = redraw_rx.borrow_and_update();
         let mut cursor_rx = self.cursor_tx.subscribe();
         let _ = cursor_rx.borrow_and_update();
+        let mut screen_off_rx = self.screen_off_tx.subscribe();
+        let _ = screen_off_rx.borrow_and_update();
 
         let (
             canvas_mode,
             android_cursor,
             client_cursor,
+            turn_screen_off,
+            input_backend,
             fps,
             bitrate_kbps,
             max_long_edge,
@@ -598,6 +620,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
                 st.canvas_mode,
                 st.android_cursor,
                 st.client_cursor,
+                st.turn_screen_off,
+                st.input_backend,
                 st.fps,
                 st.bitrate_kbps,
                 st.max_long_edge,
@@ -652,6 +676,9 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             DisplayUpdate::HidePointer
         });
         bridge.set_android_cursor(android_cursor);
+        if turn_screen_off {
+            bridge.set_screen_off(true);
+        }
 
         let mode = if let Some(gfx_handle) = ctx.gfx_handle {
             bridge
@@ -698,12 +725,32 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             StreamingMode::LegacyRgba
         };
 
+        let uinput_dev = if input_backend == InputBackendPolicy::Uinput {
+            match UinputDevice::open(disp.logical_width, disp.logical_height) {
+                Ok(dev) => {
+                    tracing::info!(
+                        w = disp.logical_width,
+                        h = disp.logical_height,
+                        "activated /dev/uinput input backend"
+                    );
+                    Some(dev)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to open /dev/uinput; falling back to helper InputManager");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         {
             let mut st = self.shared.lock().unwrap();
             st.clear_session();
             st.viewport = Some(input_vp);
             st.display_info = Some(disp);
             st.input_tx = Some(bridge.input_sender());
+            st.uinput = uinput_dev;
         }
 
         Ok(Box::new(AndroidDisplayUpdates {
@@ -724,8 +771,10 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             pending_layout: None,
             redraw_rx,
             cursor_rx,
+            screen_off_rx,
             active_android_cursor: android_cursor,
             active_client_cursor: client_cursor,
+            active_screen_off: turn_screen_off,
             mode,
             pending,
         }))
@@ -766,8 +815,10 @@ struct AndroidDisplayUpdates {
     pending_layout: Option<(DesktopSize, tokio::time::Instant)>,
     redraw_rx: watch::Receiver<u64>,
     cursor_rx: watch::Receiver<(bool, bool)>,
+    screen_off_rx: watch::Receiver<bool>,
     active_android_cursor: bool,
     active_client_cursor: bool,
+    active_screen_off: bool,
     mode: StreamingMode,
     pending: VecDeque<DisplayUpdate>,
 }
@@ -976,6 +1027,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 LayoutDebounced(DesktopSize),
                 RedrawRequested,
                 CursorConfigChanged((bool, bool)),
+                ScreenOffChanged(bool),
                 Bridge(Option<SessionEvent>),
             }
 
@@ -1001,6 +1053,10 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.cursor_rx.changed() => {
                             let pair = *self.cursor_rx.borrow_and_update();
                             SelectOutcome::CursorConfigChanged(pair)
+                        }
+                        Ok(()) = self.screen_off_rx.changed() => {
+                            let off = *self.screen_off_rx.borrow_and_update();
+                            SelectOutcome::ScreenOffChanged(off)
                         }
                         Ok(()) = self.layout_rx.changed() => {
                             let sz = *self.layout_rx.borrow_and_update();
@@ -1028,6 +1084,10 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.cursor_rx.changed() => {
                             let pair = *self.cursor_rx.borrow_and_update();
                             SelectOutcome::CursorConfigChanged(pair)
+                        }
+                        Ok(()) = self.screen_off_rx.changed() => {
+                            let off = *self.screen_off_rx.borrow_and_update();
+                            SelectOutcome::ScreenOffChanged(off)
                         }
                         Ok(()) = self.layout_rx.changed() => {
                             let sz = *self.layout_rx.borrow_and_update();
@@ -1083,6 +1143,12 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         } else {
                             DisplayUpdate::HidePointer
                         }));
+                    }
+                }
+                SelectOutcome::ScreenOffChanged(off) => {
+                    if off != self.active_screen_off {
+                        self.active_screen_off = off;
+                        self.bridge.set_screen_off(off);
                     }
                 }
                 SelectOutcome::EgfxDeclined => {
@@ -1273,16 +1339,21 @@ impl RdpServerInputHandler for AndroidRdpInput {
                                 tx.send(InputCommand::Rotate);
                             }
                             InterceptedShortcut::NavigateKey(nav_keycode) => {
-                                tx.send(InputCommand::Key {
-                                    keycode: nav_keycode,
-                                    down: true,
-                                    meta: 0,
-                                });
-                                tx.send(InputCommand::Key {
-                                    keycode: nav_keycode,
-                                    down: false,
-                                    meta: 0,
-                                });
+                                if let Some(u) = &st.uinput {
+                                    u.key_android(nav_keycode, true);
+                                    u.key_android(nav_keycode, false);
+                                } else {
+                                    tx.send(InputCommand::Key {
+                                        keycode: nav_keycode,
+                                        down: true,
+                                        meta: 0,
+                                    });
+                                    tx.send(InputCommand::Key {
+                                        keycode: nav_keycode,
+                                        down: false,
+                                        meta: 0,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1291,14 +1362,16 @@ impl RdpServerInputHandler for AndroidRdpInput {
 
                 st.pressed_keys.on_key_down(ScancodeKey { code, extended });
                 let meta = st.meta_state();
-                if let (Some(tx), Some(keycode)) =
-                    (&st.input_tx, scancode_to_android_keycode(code, extended))
-                {
-                    tx.send(InputCommand::Key {
-                        keycode,
-                        down: true,
-                        meta,
-                    });
+                if let Some(keycode) = scancode_to_android_keycode(code, extended) {
+                    if let Some(u) = &st.uinput {
+                        u.key_android(keycode, true);
+                    } else if let Some(tx) = &st.input_tx {
+                        tx.send(InputCommand::Key {
+                            keycode,
+                            down: true,
+                            meta,
+                        });
+                    }
                 }
             }
             KeyboardEvent::Released {
@@ -1314,14 +1387,16 @@ impl RdpServerInputHandler for AndroidRdpInput {
                     return;
                 }
                 let meta = st.meta_state();
-                if let (Some(tx), Some(keycode)) =
-                    (&st.input_tx, scancode_to_android_keycode(code, extended))
-                {
-                    tx.send(InputCommand::Key {
-                        keycode,
-                        down: false,
-                        meta,
-                    });
+                if let Some(keycode) = scancode_to_android_keycode(code, extended) {
+                    if let Some(u) = &st.uinput {
+                        u.key_android(keycode, false);
+                    } else if let Some(tx) = &st.input_tx {
+                        tx.send(InputCommand::Key {
+                            keycode,
+                            down: false,
+                            meta,
+                        });
+                    }
                 }
             }
             KeyboardEvent::UnicodePressed(code_unit) => {
@@ -1352,6 +1427,11 @@ impl RdpServerInputHandler for AndroidRdpInput {
                     disp.logical_height,
                     false,
                 ) {
+                    if let Some(u) = &st.uinput
+                        && (st.mouse_buttons & ANDROID_BUTTON_PRIMARY) != 0
+                    {
+                        u.touch_move(lx, ly);
+                    }
                     tx.send(InputCommand::Mouse {
                         op: "move",
                         x: lx,
@@ -1489,11 +1569,15 @@ fn dispatch_mouse_button(
 ) {
     if button == MouseButton::X1 {
         if st.mouse_back_button {
-            tx.send(InputCommand::Key {
-                keycode: ANDROID_KEYCODE_BACK,
-                down: pressed,
-                meta: st.meta_state(),
-            });
+            if let Some(u) = &st.uinput {
+                u.key_android(ANDROID_KEYCODE_BACK, pressed);
+            } else {
+                tx.send(InputCommand::Key {
+                    keycode: ANDROID_KEYCODE_BACK,
+                    down: pressed,
+                    meta: st.meta_state(),
+                });
+            }
         }
         return;
     }
@@ -1513,6 +1597,11 @@ fn dispatch_mouse_button(
             return;
         };
         st.mouse_buttons |= btn_bit;
+        if let Some(u) = &st.uinput
+            && btn_bit == ANDROID_BUTTON_PRIMARY
+        {
+            u.touch_down(lx, ly);
+        }
         tx.send(InputCommand::Mouse {
             op: "down",
             x: lx,
@@ -1531,6 +1620,11 @@ fn dispatch_mouse_button(
         if let Some((lx, ly)) =
             map_client_pointer(mx, my, vp, disp.logical_width, disp.logical_height, false)
         {
+            if let Some(u) = &st.uinput
+                && btn_bit == ANDROID_BUTTON_PRIMARY
+            {
+                u.touch_up();
+            }
             tx.send(InputCommand::Mouse {
                 op: "up",
                 x: lx,

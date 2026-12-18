@@ -337,7 +337,7 @@ sequenceDiagram
 - **M0 多 ROM 探测与真机可行性（已完成）**：产出最小 `rdps-helper` 原型 + `rdpsd --probe`，在多版本 Android 模拟器（API 33 / API 36，SELinux Enforcing）上验证：`shell` 降权、双路径捕获（`SurfaceControl` & `DisplayManager`）、MediaCodec 渐进降级编码、`InputManager` 绝对鼠标注入与 `uinput` 回退。
 - **M1 协议地基（基于 `ironrdp-*` + `sspi`，已完成）**：完成 TLS 1.2+（RSA 2048 自签 + 双指纹）+ NLA/CredSSP（NTLMv2 + 域前缀剥离）、MCS/GCC/Finalization、FastPath 输入、守护进程生命周期（`--daemon`/`--boot-start`/`--reload`/`--stop`/`--status`）与自定义“三大金刚”导航快捷键绑定。
 - **M2 高性能 GPU 直写视频（已完成）**：打通 `drdynvc` + `ironrdp-egfx`（`RDPGFX V10.7 AVC420` + ZGFX 分片封装）+ `SurfaceFlinger -> MediaCodec.createInputSurface()` GPU 零拷贝直写 H.264 管线 + 16px 对齐居中视口映射 + GOP 安全背压与丢帧自动 `request_keyframe` + 无缝横竖屏旋转（`Ctrl+Alt+Shift+R`）+ 非 EGFX 客户端自动 RGBA 回退；已在 Android 13 与 Android 16 实测通过。
-- **M3 交互完善、Kotlin 伴生设置 App 与模块服务化（下一步）**：完成屏幕物理息屏控制（`setDisplayPowerMode`）、Unicode 文本输入、`uinput` 回退实装、**Kotlin + Jetpack Compose 伴生配置 App（`rdps-manager.apk`）**、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`）打包 `.zip` 与 `.rdp`/`.cer` 导出；完成 AC-1 ~ AC-7 全部验收。
+- **M3 交互完善、Kotlin 伴生设置 App 与模块服务化（已完成）**：完成屏幕物理息屏控制（`setDisplayPowerMode`）、Unicode 文本输入、`/dev/uinput` 兜底输入后端实装、**Kotlin + Jetpack Compose 伴生配置 App（`rdps-manager.apk`）**、通用 Root 模块（`customize.sh`/`service.sh`/`action.sh`/`uninstall.sh`）打包 `android-rdps-module.zip` 与 `.rdp`/`.cer` 导出。
 - **M4 演进（可选 P2）**：**Mode 2 独立 PC 分辨率虚拟桌面模式（`display_mode = "desktop"`）**、动态窗口自适应（`MS-RDPEDISP`）、自适应码率、多指触摸（`MS-RDPEI`）、音频/剪贴板。
 
 ## 9. 风险与缓解

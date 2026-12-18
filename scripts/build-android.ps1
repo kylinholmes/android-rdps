@@ -1,5 +1,6 @@
 param(
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    [switch]$SkipApk
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,6 +57,74 @@ try {
         Copy-Item -Force $srcBin $dstBin
         $mb = [math]::Round((Get-Item $dstBin).Length / 1MB, 2)
         Write-Host "Packaged $dstBin ($mb MB)"
+    }
+
+    # 3. Build Kotlin companion app (rdps-manager.apk)
+    $apkDst = Join-Path $outRoot "rdps-manager.apk"
+    $appDir = Join-Path $repoRoot "android\app"
+    if (-not $SkipApk -and (Test-Path (Join-Path $appDir "build.gradle.kts"))) {
+        if (-not $env:JAVA_HOME -and (Test-Path "D:\Tools\jdk-21.0.12.1+1")) {
+            $env:JAVA_HOME = "D:\Tools\jdk-21.0.12.1+1"
+        }
+        $env:ANDROID_HOME = $sdkRoot
+        $env:ANDROID_SDK_ROOT = $sdkRoot
+        Write-Host "Building rdps-manager.apk via Gradle..."
+        Push-Location $appDir
+        try {
+            gradle --no-daemon assembleRelease
+            if ($LASTEXITCODE -ne 0) {
+                throw "Gradle assembleRelease failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
+        }
+        $apkFile = Get-ChildItem (Join-Path $appDir "build\outputs\apk\release") -Filter "*.apk" |
+            Select-Object -First 1
+        if (-not $apkFile) {
+            throw "No release APK found under android\app\build\outputs\apk\release"
+        }
+        Copy-Item -Force $apkFile.FullName $apkDst
+        $apkMb = [math]::Round((Get-Item $apkDst).Length / 1MB, 2)
+        Write-Host "Packaged $apkDst ($apkMb MB)"
+    }
+
+    # 4. Package universal Magisk / KernelSU / APatch module zip
+    $modSrc = Join-Path $repoRoot "android\module"
+    if (Test-Path $modSrc) {
+        $stageDir = Join-Path $outRoot "module_stage"
+        if (Test-Path $stageDir) {
+            Remove-Item -Recurse -Force $stageDir
+        }
+        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+        foreach ($f in @("module.prop", "customize.sh", "service.sh", "action.sh", "uninstall.sh")) {
+            $srcFile = Join-Path $modSrc $f
+            if (Test-Path $srcFile) {
+                $raw = [System.IO.File]::ReadAllText($srcFile)
+                $lf = $raw.Replace("`r`n", "`n")
+                [System.IO.File]::WriteAllText((Join-Path $stageDir $f), $lf, [System.Text.UTF8Encoding]::new($false))
+            }
+        }
+
+        $filesDir = Join-Path $stageDir "files"
+        New-Item -ItemType Directory -Force -Path (Join-Path $filesDir "arm64-v8a") | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $filesDir "x86_64") | Out-Null
+        Copy-Item -Force (Join-Path $outRoot "arm64-v8a\rdpsd") (Join-Path $filesDir "arm64-v8a\rdpsd")
+        Copy-Item -Force (Join-Path $outRoot "x86_64\rdpsd") (Join-Path $filesDir "x86_64\rdpsd")
+        Copy-Item -Force (Join-Path $outRoot "rdps-helper.dex") (Join-Path $filesDir "rdps-helper.dex")
+        if (Test-Path $apkDst) {
+            Copy-Item -Force $apkDst (Join-Path $filesDir "rdps-manager.apk")
+        }
+
+        $zipDst = Join-Path $outRoot "android-rdps-module.zip"
+        if (Test-Path $zipDst) {
+            Remove-Item -Force $zipDst
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipDst, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+        Remove-Item -Recurse -Force $stageDir
+        $zipMb = [math]::Round((Get-Item $zipDst).Length / 1MB, 2)
+        Write-Host "Packaged $zipDst ($zipMb MB)"
     }
 } finally {
     Pop-Location

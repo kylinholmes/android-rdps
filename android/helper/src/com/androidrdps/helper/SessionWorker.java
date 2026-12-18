@@ -57,6 +57,7 @@ public final class SessionWorker {
     private long secondaryDownTime = 0L;
     private boolean hovering = false;
     private final long[] keyDownTimes = new long[320];
+    private boolean screenTurnedOff = false;
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
     private int initialRotation = 0;
@@ -119,6 +120,10 @@ public final class SessionWorker {
                 cursorOverlay.close();
             }
             stopCapture();
+            if (screenTurnedOff) {
+                DeviceStateHelper.setPhysicalDisplayPowerOff(false);
+                screenTurnedOff = false;
+            }
             restoreRotationIfNeeded();
         }
     }
@@ -164,6 +169,11 @@ public final class SessionWorker {
             boolean visible = extractJsonBool(json, "visible");
             if (cursorOverlay != null) {
                 cursorOverlay.setEnabled(visible);
+            }
+        } else if ("set_screen_off".equals(cmd)) {
+            boolean off = extractJsonBool(json, "off");
+            if (off != screenTurnedOff && DeviceStateHelper.setPhysicalDisplayPowerOff(off)) {
+                screenTurnedOff = off;
             }
         } else if ("stop".equals(cmd)) {
             stopCapture();

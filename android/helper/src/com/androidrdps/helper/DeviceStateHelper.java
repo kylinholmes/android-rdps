@@ -9,7 +9,87 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 
 public final class DeviceStateHelper {
+    private static final int POWER_MODE_OFF = 0;
+    private static final int POWER_MODE_NORMAL = 2;
+
     private DeviceStateHelper() {}
+
+    public static boolean setPhysicalDisplayPowerOff(boolean off) {
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            Method setPower = sc.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
+            setPower.setAccessible(true);
+            IBinder token = acquirePhysicalDisplayToken(sc);
+            if (token == null) {
+                return false;
+            }
+            setPower.invoke(null, token, off ? POWER_MODE_OFF : POWER_MODE_NORMAL);
+            return true;
+        } catch (Throwable t) {
+            System.err.println("rdps-helper setDisplayPowerMode(" + off + ") failed: "
+                    + DisplayCapture.unwrapMessage(t));
+            return false;
+        }
+    }
+
+    private static IBinder acquirePhysicalDisplayToken(Class<?> sc) throws Exception {
+        if (Build.VERSION.SDK_INT < 34) {
+            try {
+                Method getInternal = sc.getDeclaredMethod("getInternalDisplayToken");
+                Object tok = getInternal.invoke(null);
+                if (tok instanceof IBinder) {
+                    return (IBinder) tok;
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+            try {
+                Method getIds = sc.getDeclaredMethod("getPhysicalDisplayIds");
+                long[] ids = (long[]) getIds.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    Method getTok = sc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+                    Object tok = getTok.invoke(null, ids[0]);
+                    if (tok instanceof IBinder) {
+                        return (IBinder) tok;
+                    }
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+
+        File servicesJar = new File("/system/framework/services.jar");
+        File nativeLib64 = new File("/system/lib64/libandroid_servers.so");
+        File nativeLib32 = new File("/system/lib/libandroid_servers.so");
+        if (!servicesJar.canRead() || (!nativeLib64.canRead() && !nativeLib32.canRead())) {
+            return null;
+        }
+        String libDir = nativeLib64.canRead() ? "/system/lib64" : "/system/lib";
+        Class<?> clf = Class.forName("com.android.internal.os.ClassLoaderFactory");
+        Method createCl = clf.getDeclaredMethod(
+                "createClassLoader",
+                String.class,
+                String.class,
+                String.class,
+                ClassLoader.class,
+                int.class,
+                boolean.class,
+                String.class);
+        ClassLoader cl = (ClassLoader) createCl.invoke(
+                null,
+                servicesJar.getPath(),
+                libDir,
+                null,
+                ClassLoader.getSystemClassLoader(),
+                0,
+                true,
+                null);
+        Class<?> dc = cl.loadClass("com.android.server.display.DisplayControl");
+        long[] ids = (long[]) dc.getDeclaredMethod("getPhysicalDisplayIds").invoke(null);
+        if (ids == null || ids.length == 0) {
+            return null;
+        }
+        Object tok = dc.getDeclaredMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+        return tok instanceof IBinder ? (IBinder) tok : null;
+    }
 
     public static final class RotationStatus {
         public final boolean available;

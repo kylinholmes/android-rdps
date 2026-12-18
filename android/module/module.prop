@@ -1,0 +1,6 @@
+id=rdpsd
+name=Android RDPS
+version=v0.1.0
+versionCode=1
+author=kylinholmes
+description=High-performance standard RDP server (GPU Surface -> MediaCodec H.264 -> RDPGFX AVC420) with Kotlin Manager App for Magisk / KernelSU / APatch.

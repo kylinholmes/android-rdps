@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rdps_common::{
-    CanvasMode, HelperUidPolicy, RdpsConfig, RootEnvProbe, SystemProbeReport, compute_nt_hash,
-    config::DEFAULT_CONFIG_PATH,
+    CanvasMode, HelperUidPolicy, InputBackendPolicy, RdpsConfig, RootEnvProbe, SystemProbeReport,
+    compute_nt_hash, config::DEFAULT_CONFIG_PATH,
 };
 use rdps_input::probe_uinput;
 use rdps_server::{ServerTlsIdentity, build_rdp_server, parse_shortcuts_from_config};
@@ -76,6 +76,54 @@ struct Cli {
     /// Enable or disable the local RDP client cursor (`true` or `false`).
     #[arg(long)]
     set_client_cursor: Option<bool>,
+
+    /// Atomically update listening port (`1..=65535`).
+    #[arg(long)]
+    set_port: Option<u16>,
+
+    /// Atomically update target FPS (`1..=120`).
+    #[arg(long)]
+    set_fps: Option<u32>,
+
+    /// Atomically update video bitrate in kbps (`200..=100000`).
+    #[arg(long)]
+    set_bitrate: Option<u32>,
+
+    /// Enable or disable physical screen off while RDP session is active (`true` or `false`).
+    #[arg(long)]
+    set_turn_screen_off: Option<bool>,
+
+    /// Enable or disable boot autostart (`true` or `false`).
+    #[arg(long)]
+    set_autostart: Option<bool>,
+
+    /// Set input injection backend (`auto`, `input_manager`, or `uinput`).
+    #[arg(long)]
+    set_input_backend: Option<String>,
+
+    /// Set Back shortcut bindings (e.g. `Esc|Alt+Left|F1`).
+    #[arg(long)]
+    set_shortcut_back: Option<String>,
+
+    /// Set Home shortcut bindings (e.g. `Win|Ctrl+Alt+H|F2`).
+    #[arg(long)]
+    set_shortcut_home: Option<String>,
+
+    /// Set Recents shortcut bindings (e.g. `Menu|Ctrl+Alt+Tab|F3`).
+    #[arg(long)]
+    set_shortcut_recents: Option<String>,
+
+    /// Set Rotation shortcut bindings (e.g. `Ctrl+Alt+Shift+R|F4`).
+    #[arg(long)]
+    set_rotation_shortcut: Option<String>,
+
+    /// Export a ready-to-use `.rdp` connection profile (`keyboardhook:i:2`, `smart sizing:i:1`).
+    #[arg(long)]
+    export_rdp: Option<PathBuf>,
+
+    /// Host IP or address written into `--export-rdp` (default `127.0.0.1`).
+    #[arg(long, default_value = "127.0.0.1")]
+    export_rdp_host: String,
 
     /// Print TLS certificate SHA-256 and SHA-1 fingerprints (generating cert if missing).
     #[arg(long)]
@@ -149,6 +197,16 @@ async fn main() -> Result<()> {
     if cli.set_canvas_mode.is_some()
         || cli.set_android_cursor.is_some()
         || cli.set_client_cursor.is_some()
+        || cli.set_port.is_some()
+        || cli.set_fps.is_some()
+        || cli.set_bitrate.is_some()
+        || cli.set_turn_screen_off.is_some()
+        || cli.set_autostart.is_some()
+        || cli.set_input_backend.is_some()
+        || cli.set_shortcut_back.is_some()
+        || cli.set_shortcut_home.is_some()
+        || cli.set_shortcut_recents.is_some()
+        || cli.set_rotation_shortcut.is_some()
     {
         let mut cfg = RdpsConfig::load_or_default(&cli.config)?;
         if let Some(mode_raw) = &cli.set_canvas_mode {
@@ -160,14 +218,59 @@ async fn main() -> Result<()> {
         if let Some(cc) = cli.set_client_cursor {
             cfg.client_cursor = cc;
         }
+        if let Some(port) = cli.set_port {
+            cfg.port = port;
+        }
+        if let Some(fps) = cli.set_fps {
+            cfg.fps = fps;
+        }
+        if let Some(br) = cli.set_bitrate {
+            cfg.bitrate_kbps = br;
+        }
+        if let Some(off) = cli.set_turn_screen_off {
+            cfg.turn_screen_off = off;
+        }
+        if let Some(auto) = cli.set_autostart {
+            cfg.autostart = auto;
+        }
+        if let Some(ib) = &cli.set_input_backend {
+            cfg.input_backend = parse_input_backend_arg(ib)?;
+        }
+        if let Some(s) = &cli.set_shortcut_back {
+            cfg.shortcut_back = s.clone();
+        }
+        if let Some(s) = &cli.set_shortcut_home {
+            cfg.shortcut_home = s.clone();
+        }
+        if let Some(s) = &cli.set_shortcut_recents {
+            cfg.shortcut_recents = s.clone();
+        }
+        if let Some(s) = &cli.set_rotation_shortcut {
+            cfg.rotation_shortcut = s.clone();
+        }
+        parse_shortcuts_from_config(&cfg)?;
         cfg.save_atomic_0600(&cli.config)?;
-        println!(
-            "Updated config (canvas_mode={:?}, android_cursor={}, client_cursor={}) in {}",
-            cfg.canvas_mode,
-            cfg.android_cursor,
-            cfg.client_cursor,
-            cli.config.display()
+        println!("Updated configuration in {}", cli.config.display());
+        return Ok(());
+    }
+
+    if let Some(dst) = &cli.export_rdp {
+        let cfg = RdpsConfig::load_or_default(&cli.config)?;
+        let content = format!(
+            "full address:s:{host}:{port}\r\n\
+             username:s:{user}\r\n\
+             keyboardhook:i:2\r\n\
+             smart sizing:i:1\r\n\
+             desktopwidth:i:1280\r\n\
+             desktopheight:i:720\r\n\
+             screen mode id:i:1\r\n",
+            host = cli.export_rdp_host.trim(),
+            port = cfg.port,
+            user = cfg.username.trim(),
         );
+        std::fs::write(dst, content)
+            .with_context(|| format!("failed to export RDP profile to {}", dst.display()))?;
+        println!("Exported RDP profile to {}", dst.display());
         return Ok(());
     }
 
@@ -725,6 +828,17 @@ fn parse_canvas_mode_arg(raw: &str) -> Result<CanvasMode> {
         "client" => Ok(CanvasMode::Client),
         "device" => Ok(CanvasMode::Device),
         other => bail!("invalid canvas mode '{other}': expected 'client' or 'device'"),
+    }
+}
+
+fn parse_input_backend_arg(raw: &str) -> Result<InputBackendPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(InputBackendPolicy::Auto),
+        "input_manager" | "inputmanager" => Ok(InputBackendPolicy::InputManager),
+        "uinput" => Ok(InputBackendPolicy::Uinput),
+        other => {
+            bail!("invalid input_backend '{other}': expected 'auto', 'input_manager', or 'uinput'")
+        }
     }
 }
 
