@@ -95,6 +95,10 @@ struct Cli {
     #[arg(long)]
     set_turn_screen_off: Option<bool>,
 
+    /// Enable or disable real-time system audio forwarding over RDPSND (`true` or `false`).
+    #[arg(long)]
+    set_audio: Option<bool>,
+
     /// Enable or disable boot autostart (`true` or `false`).
     #[arg(long)]
     set_autostart: Option<bool>,
@@ -203,6 +207,7 @@ async fn main() -> Result<()> {
         || cli.set_fps.is_some()
         || cli.set_bitrate.is_some()
         || cli.set_turn_screen_off.is_some()
+        || cli.set_audio.is_some()
         || cli.set_autostart.is_some()
         || cli.set_input_backend.is_some()
         || cli.set_shortcut_back.is_some()
@@ -231,6 +236,9 @@ async fn main() -> Result<()> {
         }
         if let Some(off) = cli.set_turn_screen_off {
             cfg.turn_screen_off = off;
+        }
+        if let Some(audio) = cli.set_audio {
+            cfg.audio_enabled = audio;
         }
         if let Some(auto) = cli.set_autostart {
             cfg.autostart = auto;
@@ -265,6 +273,7 @@ async fn main() -> Result<()> {
              smart sizing:i:1\r\n\
              desktopwidth:i:1280\r\n\
              desktopheight:i:720\r\n\
+             audiomode:i:0\r\n\
              screen mode id:i:1\r\n",
             host = cli.export_rdp_host.trim(),
             port = cfg.port,
@@ -788,6 +797,7 @@ fn print_daemon_status(cli: &Cli) -> Result<()> {
             "fps": cfg.fps,
             "bitrate_kbps": cfg.bitrate_kbps,
             "turn_screen_off": cfg.turn_screen_off,
+            "audio_enabled": cfg.audio_enabled,
             "input_backend": cfg.input_backend,
             "android_cursor": cfg.android_cursor,
             "client_cursor": cfg.client_cursor,
@@ -863,6 +873,7 @@ pub(crate) fn build_status_json(config_path: &Path) -> Result<serde_json::Value>
         "fps": cfg.fps,
         "bitrate_kbps": cfg.bitrate_kbps,
         "turn_screen_off": cfg.turn_screen_off,
+        "audio_enabled": cfg.audio_enabled,
         "input_backend": cfg.input_backend,
         "android_cursor": cfg.android_cursor,
         "client_cursor": cfg.client_cursor,
@@ -899,6 +910,7 @@ pub(crate) async fn execute_probe_for_control(
         set_fps: None,
         set_bitrate: None,
         set_turn_screen_off: None,
+        set_audio: None,
         set_autostart: None,
         set_input_backend: None,
         set_shortcut_back: None,

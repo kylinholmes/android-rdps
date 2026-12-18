@@ -31,6 +31,7 @@ use rdps_video::{
 };
 use tokio::sync::{mpsc, watch};
 
+use crate::audio::{AndroidSoundFactory, AudioFormatSpec, AudioHub};
 use crate::clipboard::{AndroidCliprdrFactory, ClipboardHub};
 use crate::egfx::{
     AndroidGfxFactory, EgfxSignalHub, EgfxSurfaceTopology, configure_egfx_viewport_surface,
@@ -59,6 +60,7 @@ pub struct LiveReloadHandle {
     shared: Arc<Mutex<ActiveSessionState>>,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
     screen_off_tx: Arc<watch::Sender<bool>>,
+    audio_tx: Arc<watch::Sender<bool>>,
     bitrate_tx: Arc<watch::Sender<u32>>,
 }
 
@@ -83,6 +85,7 @@ impl LiveReloadHandle {
             st.client_cursor = cfg.client_cursor;
             st.mouse_back_button = cfg.mouse_back_button;
             st.turn_screen_off = cfg.turn_screen_off;
+            st.audio_enabled = cfg.audio_enabled;
             st.input_backend = cfg.input_backend;
             st.canvas_mode = cfg.canvas_mode;
             st.fps = cfg_fps;
@@ -93,6 +96,7 @@ impl LiveReloadHandle {
         }
         let _ = self.cursor_tx.send((cfg.android_cursor, cfg.client_cursor));
         let _ = self.screen_off_tx.send(cfg.turn_screen_off);
+        let _ = self.audio_tx.send(cfg.audio_enabled);
         let _ = self.bitrate_tx.send(cfg_bitrate);
 
         if cfg.is_credentials_configured() {
@@ -151,6 +155,8 @@ pub fn build_rdp_server(
     let cursor_tx = Arc::new(cursor_tx);
     let (screen_off_tx, _) = watch::channel(cfg.turn_screen_off);
     let screen_off_tx = Arc::new(screen_off_tx);
+    let (audio_tx, _) = watch::channel(cfg.audio_enabled);
+    let audio_tx = Arc::new(audio_tx);
     let (bitrate_tx, _) = watch::channel(cfg_bitrate);
     let bitrate_tx = Arc::new(bitrate_tx);
     let (layout_tx, _) = watch::channel::<Option<DesktopSize>>(None);
@@ -161,6 +167,7 @@ pub fn build_rdp_server(
         client_cursor: cfg.client_cursor,
         mouse_back_button: cfg.mouse_back_button,
         turn_screen_off: cfg.turn_screen_off,
+        audio_enabled: cfg.audio_enabled,
         input_backend: cfg.input_backend,
         canvas_mode: cfg.canvas_mode,
         fps: cfg_fps,
@@ -178,6 +185,7 @@ pub fn build_rdp_server(
 
     let egfx_hub = EgfxSignalHub::new();
     let clipboard_hub = ClipboardHub::new();
+    let audio_hub = AudioHub::new();
 
     // Determine initial server-offered desktop size & client-size policy:
     // - `CanvasMode::Device`: `honor_client_desktop_size = None` so `DemandActivePdu` immediately
@@ -228,8 +236,10 @@ pub fn build_rdp_server(
             source,
             egfx_hub: egfx_hub.clone(),
             clipboard_hub: clipboard_hub.clone(),
+            audio_hub: audio_hub.clone(),
             cursor_tx: cursor_tx.clone(),
             screen_off_tx: screen_off_tx.clone(),
+            audio_tx: audio_tx.clone(),
             bitrate_tx: bitrate_tx.clone(),
             layout_tx: Arc::new(layout_tx),
             redraw_tx: Arc::new(redraw_tx),
@@ -241,6 +251,7 @@ pub fn build_rdp_server(
             prepared_bridge: None,
         })
         .with_cliprdr_factory(Some(Box::new(AndroidCliprdrFactory::new(clipboard_hub))))
+        .with_sound_factory(Some(Box::new(AndroidSoundFactory::new(audio_hub))))
         .with_gfx_factory(Some(Box::new(AndroidGfxFactory::new(
             egfx_hub.clone(),
             DEFAULT_MAX_FRAMES_IN_FLIGHT,
@@ -277,6 +288,7 @@ pub fn build_rdp_server(
         shared,
         cursor_tx,
         screen_off_tx,
+        audio_tx,
         bitrate_tx,
     };
 
@@ -289,6 +301,7 @@ struct ActiveSessionState {
     client_cursor: bool,
     mouse_back_button: bool,
     turn_screen_off: bool,
+    audio_enabled: bool,
     input_backend: InputBackendPolicy,
     canvas_mode: CanvasMode,
     fps: u32,
@@ -322,6 +335,7 @@ impl Default for ActiveSessionState {
             client_cursor: true,
             mouse_back_button: true,
             turn_screen_off: false,
+            audio_enabled: true,
             input_backend: InputBackendPolicy::Auto,
             canvas_mode: CanvasMode::Client,
             fps: 30,
@@ -512,8 +526,10 @@ struct AndroidRdpDisplay {
     source: SessionSourceConfig,
     egfx_hub: EgfxSignalHub,
     clipboard_hub: ClipboardHub,
+    audio_hub: AudioHub,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
     screen_off_tx: Arc<watch::Sender<bool>>,
+    audio_tx: Arc<watch::Sender<bool>>,
     bitrate_tx: Arc<watch::Sender<u32>>,
     layout_tx: Arc<watch::Sender<Option<DesktopSize>>>,
     redraw_tx: Arc<watch::Sender<u64>>,
@@ -634,6 +650,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let _ = cursor_rx.borrow_and_update();
         let mut screen_off_rx = self.screen_off_tx.subscribe();
         let _ = screen_off_rx.borrow_and_update();
+        let mut audio_rx = self.audio_tx.subscribe();
+        let _ = audio_rx.borrow_and_update();
         let mut bitrate_rx = self.bitrate_tx.subscribe();
         let _ = bitrate_rx.borrow_and_update();
 
@@ -642,6 +660,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             android_cursor,
             client_cursor,
             turn_screen_off,
+            audio_enabled,
             input_backend,
             fps,
             bitrate_kbps,
@@ -655,6 +674,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
                 st.android_cursor,
                 st.client_cursor,
                 st.turn_screen_off,
+                st.audio_enabled,
                 st.input_backend,
                 st.fps,
                 st.bitrate_kbps,
@@ -800,6 +820,14 @@ impl RdpServerDisplay for AndroidRdpDisplay {
 
         let (remote_clip_tx, remote_clip_rx) = mpsc::unbounded_channel::<String>();
         let clipboard_session_id = self.clipboard_hub.attach_session(remote_clip_tx);
+        let (audio_session_id, mut audio_neg_rx) = self.audio_hub.attach_session();
+        let initial_audio_spec = *audio_neg_rx.borrow_and_update();
+        let started_audio_spec = if audio_enabled && let Some(spec) = initial_audio_spec {
+            bridge.start_audio(spec.sample_rate, spec.channels);
+            Some(spec)
+        } else {
+            None
+        };
 
         Ok(Box::new(AndroidDisplayUpdates {
             shared: self.shared.clone(),
@@ -807,6 +835,13 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             clipboard_hub: self.clipboard_hub.clone(),
             clipboard_session_id,
             remote_clip_rx,
+            audio_hub: self.audio_hub.clone(),
+            audio_session_id,
+            audio_rx,
+            audio_neg_rx,
+            active_audio_enabled: audio_enabled,
+            active_audio_spec: initial_audio_spec,
+            started_audio_spec,
             bridge,
             canvas_mode,
             client_max_bounds: self.client_max_bounds,
@@ -861,6 +896,13 @@ struct AndroidDisplayUpdates {
     clipboard_hub: ClipboardHub,
     clipboard_session_id: u64,
     remote_clip_rx: mpsc::UnboundedReceiver<String>,
+    audio_hub: AudioHub,
+    audio_session_id: u64,
+    audio_rx: watch::Receiver<bool>,
+    audio_neg_rx: watch::Receiver<Option<AudioFormatSpec>>,
+    active_audio_enabled: bool,
+    active_audio_spec: Option<AudioFormatSpec>,
+    started_audio_spec: Option<AudioFormatSpec>,
     bridge: SessionBridge,
     canvas_mode: CanvasMode,
     client_max_bounds: DesktopSize,
@@ -886,6 +928,35 @@ struct AndroidDisplayUpdates {
 }
 
 impl AndroidDisplayUpdates {
+    fn sync_audio_capture_state(&mut self) {
+        let desired = if self.active_audio_enabled {
+            self.active_audio_spec
+        } else {
+            None
+        };
+        if desired == self.started_audio_spec {
+            return;
+        }
+        match desired {
+            Some(spec) => {
+                tracing::info!(
+                    sample_rate = spec.sample_rate,
+                    channels = spec.channels,
+                    "starting Android REMOTE_SUBMIX audio capture for RDPSND"
+                );
+                self.bridge.start_audio(spec.sample_rate, spec.channels);
+                self.started_audio_spec = Some(spec);
+            }
+            None => {
+                tracing::info!(
+                    "stopping Android REMOTE_SUBMIX audio capture (restoring local speaker)"
+                );
+                self.bridge.stop_audio();
+                self.started_audio_spec = None;
+            }
+        }
+    }
+
     fn try_activate_egfx_surface(&mut self) {
         let StreamingMode::EgfxAvc420(egfx) = &mut self.mode else {
             return;
@@ -1161,6 +1232,8 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 RedrawRequested,
                 CursorConfigChanged((bool, bool)),
                 ScreenOffChanged(bool),
+                AudioConfigChanged(bool),
+                AudioNegotiatedChanged(Option<AudioFormatSpec>),
                 BitrateConfigChanged(u32),
                 RemoteClipboardText(String),
                 Bridge(Option<SessionEvent>),
@@ -1192,6 +1265,14 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.screen_off_rx.changed() => {
                             let off = *self.screen_off_rx.borrow_and_update();
                             SelectOutcome::ScreenOffChanged(off)
+                        }
+                        Ok(()) = self.audio_rx.changed() => {
+                            let enabled = *self.audio_rx.borrow_and_update();
+                            SelectOutcome::AudioConfigChanged(enabled)
+                        }
+                        Ok(()) = self.audio_neg_rx.changed() => {
+                            let spec = *self.audio_neg_rx.borrow_and_update();
+                            SelectOutcome::AudioNegotiatedChanged(spec)
                         }
                         Ok(()) = self.bitrate_rx.changed() => {
                             let br = *self.bitrate_rx.borrow_and_update();
@@ -1230,6 +1311,14 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.screen_off_rx.changed() => {
                             let off = *self.screen_off_rx.borrow_and_update();
                             SelectOutcome::ScreenOffChanged(off)
+                        }
+                        Ok(()) = self.audio_rx.changed() => {
+                            let enabled = *self.audio_rx.borrow_and_update();
+                            SelectOutcome::AudioConfigChanged(enabled)
+                        }
+                        Ok(()) = self.audio_neg_rx.changed() => {
+                            let spec = *self.audio_neg_rx.borrow_and_update();
+                            SelectOutcome::AudioNegotiatedChanged(spec)
                         }
                         Ok(()) = self.bitrate_rx.changed() => {
                             let br = *self.bitrate_rx.borrow_and_update();
@@ -1300,6 +1389,16 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         self.bridge.set_screen_off(off);
                     }
                 }
+                SelectOutcome::AudioConfigChanged(enabled) => {
+                    if enabled != self.active_audio_enabled {
+                        self.active_audio_enabled = enabled;
+                        self.sync_audio_capture_state();
+                    }
+                }
+                SelectOutcome::AudioNegotiatedChanged(spec) => {
+                    self.active_audio_spec = spec;
+                    self.sync_audio_capture_state();
+                }
                 SelectOutcome::BitrateConfigChanged(cfg_br) => {
                     if let StreamingMode::EgfxAvc420(egfx) = &mut self.mode {
                         let auto = cfg_br == 0;
@@ -1337,6 +1436,11 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 SelectOutcome::Bridge(None) => return Ok(None),
                 SelectOutcome::Bridge(Some(SessionEvent::ClipboardChanged(text))) => {
                     self.clipboard_hub.on_android_clipboard_changed(text);
+                }
+                SelectOutcome::Bridge(Some(SessionEvent::AudioPcm(pkt))) => {
+                    if self.active_audio_enabled {
+                        self.audio_hub.send_pcm_wave(pkt.pts_us, pkt.data.to_vec());
+                    }
                 }
                 SelectOutcome::Bridge(Some(SessionEvent::DisplayChanged(new_disp))) => {
                     let mut desktop_resized = None;
@@ -1477,6 +1581,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
 impl Drop for AndroidDisplayUpdates {
     fn drop(&mut self) {
         self.clipboard_hub.detach_session(self.clipboard_session_id);
+        self.audio_hub.detach_session(self.audio_session_id);
         if let Ok(mut st) = self.shared.lock() {
             st.clear_session();
         }

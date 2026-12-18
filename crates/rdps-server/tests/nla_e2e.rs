@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::mcs;
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_rdpsnd::client::{Rdpsnd as RdpsndClient, RdpsndClientHandler, RdpsndDvc};
+use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_svc::client_encode_svc_messages;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed};
 use rdps_common::{CanvasMode, RdpsConfig, compute_nt_hash};
@@ -1537,4 +1540,510 @@ async fn live_target_cliprdr_smoke() {
     if let Some(expected) = expect_receive {
         assert_eq!(got.as_deref(), Some(expected.as_str()));
     }
+}
+
+#[derive(Debug, Default)]
+struct AudioSpyState {
+    waves_received: usize,
+    total_pcm_bytes: usize,
+    non_zero_waves: usize,
+    last_format: Option<(u32, u16, u16)>,
+    last_wave_len: usize,
+    timestamps: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct SpyRdpsndClientHandler {
+    formats: Vec<AudioFormat>,
+    state: Arc<Mutex<AudioSpyState>>,
+}
+
+impl SpyRdpsndClientHandler {
+    fn new(state: Arc<Mutex<AudioSpyState>>) -> Self {
+        Self {
+            formats: vec![
+                AudioFormat {
+                    format: WaveFormat::PCM,
+                    n_channels: 2,
+                    n_samples_per_sec: 48_000,
+                    n_avg_bytes_per_sec: 48_000 * 4,
+                    n_block_align: 4,
+                    bits_per_sample: 16,
+                    data: None,
+                },
+                AudioFormat {
+                    format: WaveFormat::PCM,
+                    n_channels: 2,
+                    n_samples_per_sec: 44_100,
+                    n_avg_bytes_per_sec: 44_100 * 4,
+                    n_block_align: 4,
+                    bits_per_sample: 16,
+                    data: None,
+                },
+            ],
+            state,
+        }
+    }
+}
+
+impl RdpsndClientHandler for SpyRdpsndClientHandler {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn wave(&mut self, format: &AudioFormat, ts: u32, data: Cow<'_, [u8]>) {
+        let mut st = self.state.lock().unwrap();
+        st.waves_received += 1;
+        st.total_pcm_bytes += data.len();
+        st.last_wave_len = data.len();
+        st.last_format = Some((
+            format.n_samples_per_sec,
+            format.n_channels,
+            format.bits_per_sample,
+        ));
+        if data.iter().any(|&b| b != 0) {
+            st.non_zero_waves += 1;
+        }
+        st.timestamps.push(ts);
+    }
+
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+    fn close(&mut self) {}
+}
+
+#[tokio::test]
+async fn e2e_rdpsnd_dvc_audio_pcm_stream_and_live_toggle() {
+    let tmp_dir = std::env::temp_dir().join(format!("rdps-audio-dvc-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let tls = ServerTlsIdentity::load_or_generate(&cert_path, &key_path).unwrap();
+
+    let password = "AudioDvcPassword#2026";
+    let base_cfg = RdpsConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        username: "android".to_string(),
+        nt_hash: compute_nt_hash(password).unwrap(),
+        tls_cert: cert_path,
+        tls_key: key_path,
+        audio_enabled: true,
+        fps: 30,
+        ..RdpsConfig::default()
+    };
+    base_cfg.validate().unwrap();
+
+    let (mut server, reload_handle) = build_rdp_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &base_cfg,
+        tls,
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 30,
+        },
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let client_flow = async {
+        let listen_addr = loop {
+            if let Ok(Some(addr)) = handle.local_addr().await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let mut client_cfg = make_client_config("android", password, Some("WIN11-AUDIO"), true);
+        client_cfg.audio_playback_mode = Some(AudioPlaybackMode::Client);
+        client_cfg.support_dyn_vc_gfx_protocol = true;
+
+        let audio_spy = Arc::new(Mutex::new(AudioSpyState::default()));
+        let egfx_spy = Arc::new(Mutex::new(EgfxSpyState {
+            awaiting_fresh_idr: true,
+            ..EgfxSpyState::default()
+        }));
+        let egfx_client = GraphicsPipelineClient::new(
+            Box::new(SpyEgfxClientHandler {
+                state: egfx_spy.clone(),
+            }),
+            Some(Box::new(SpyAvc420Decoder {
+                state: egfx_spy.clone(),
+            })),
+        );
+        let rdpsnd_dvc = RdpsndDvc::new(Box::new(SpyRdpsndClientHandler::new(audio_spy.clone())));
+        let drdynvc = DrdynvcClient::new()
+            .with_dynamic_channel(egfx_client)
+            .with_dynamic_channel(rdpsnd_dvc);
+
+        let tcp = TcpStream::connect(listen_addr).await.unwrap();
+        let client_addr = tcp.local_addr().unwrap();
+        let mut framed = TokioFramed::new(tcp);
+        let mut connector = ClientConnector::new(client_cfg, client_addr)
+            .with_static_channel(drdynvc)
+            .with_static_channel(RdpsndClient::new(Box::new(SpyRdpsndClientHandler::new(
+                audio_spy.clone(),
+            ))));
+
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .unwrap();
+        let tcp_stream = framed.into_inner_no_leftover();
+        let (tls_stream, server_cert) =
+            ironrdp_tls::upgrade(tcp_stream, "localhost").await.unwrap();
+        let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+            .unwrap()
+            .to_vec();
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut tls_framed = TokioFramed::new(tls_stream);
+        let outcome = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut tls_framed,
+            &mut NoopNetworkClient,
+            ServerName::new("localhost"),
+            server_pub_key,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut conn_res = match outcome {
+            ConnectionOutcome::Connected(res) => res,
+            ConnectionOutcome::Redirected(_) => panic!("unexpected redirect"),
+        };
+
+        // 1. Verify initial 48 kHz 2ch 16-bit PCM wave delivery over AUDIO_PLAYBACK_DVC
+        let mut saw_pointer = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if audio_spy.lock().unwrap().waves_received >= 5 {
+                break;
+            }
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(250), tls_framed.read_pdu()).await
+            {
+                process_egfx_session_pdu(
+                    &mut tls_framed,
+                    &mut conn_res,
+                    &mut saw_pointer,
+                    action,
+                    &bytes,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        {
+            let st = audio_spy.lock().unwrap();
+            assert!(
+                st.waves_received >= 5,
+                "expected >= 5 RDPSND PCM waves over AUDIO_PLAYBACK_DVC, got {st:?}"
+            );
+            assert_eq!(st.last_format, Some((48_000, 2, 16)));
+            assert_eq!(
+                st.last_wave_len, 3840,
+                "20ms @ 48kHz stereo 16-bit = 3840 B"
+            );
+            assert_eq!(st.non_zero_waves, st.waves_received);
+        }
+
+        // 2. Live-disable audio_enabled without dropping session -> PCM stream must stop cleanly
+        let mut muted_cfg = base_cfg.clone();
+        muted_cfg.audio_enabled = false;
+        reload_handle.reload_from_config(&muted_cfg).unwrap();
+
+        // Drain any already-queued waves for 150ms
+        let drain_until = tokio::time::Instant::now() + Duration::from_millis(150);
+        while tokio::time::Instant::now() < drain_until {
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(40), tls_framed.read_pdu()).await
+            {
+                process_egfx_session_pdu(
+                    &mut tls_framed,
+                    &mut conn_res,
+                    &mut saw_pointer,
+                    action,
+                    &bytes,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let count_when_muted = audio_spy.lock().unwrap().waves_received;
+        let quiet_until = tokio::time::Instant::now() + Duration::from_millis(250);
+        while tokio::time::Instant::now() < quiet_until {
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(40), tls_framed.read_pdu()).await
+            {
+                process_egfx_session_pdu(
+                    &mut tls_framed,
+                    &mut conn_res,
+                    &mut saw_pointer,
+                    action,
+                    &bytes,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            audio_spy.lock().unwrap().waves_received,
+            count_when_muted,
+            "audio waves must cease immediately once audio_enabled is toggled off"
+        );
+
+        // 3. Re-enable audio_enabled mid-session -> PCM stream resumes immediately
+        reload_handle.reload_from_config(&base_cfg).unwrap();
+        let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < resume_deadline {
+            if audio_spy.lock().unwrap().waves_received >= count_when_muted + 3 {
+                break;
+            }
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(200), tls_framed.read_pdu()).await
+            {
+                process_egfx_session_pdu(
+                    &mut tls_framed,
+                    &mut conn_res,
+                    &mut saw_pointer,
+                    action,
+                    &bytes,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        assert!(
+            audio_spy.lock().unwrap().waves_received >= count_when_muted + 3,
+            "expected RDPSND waves to resume after toggling audio_enabled back on"
+        );
+
+        drop(tls_framed);
+        let _ = handle.quit("rdpsnd dvc e2e complete");
+        let _ = stop_tx.send(());
+    };
+
+    tokio::select! {
+        res = server.run() => res.unwrap(),
+        _ = async {
+            client_flow.await;
+            let _ = stop_rx.await;
+        } => {}
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_rdpsnd_static_channel_fallback() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rdps-audio-static-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let tls = ServerTlsIdentity::load_or_generate(&cert_path, &key_path).unwrap();
+
+    let password = "AudioStaticPass#2026";
+    let cfg = RdpsConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        username: "android".to_string(),
+        nt_hash: compute_nt_hash(password).unwrap(),
+        tls_cert: cert_path,
+        tls_key: key_path,
+        audio_enabled: true,
+        fps: 30,
+        ..RdpsConfig::default()
+    };
+
+    let (mut server, _reload_handle) = build_rdp_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &cfg,
+        tls,
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 30,
+        },
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let client_flow = async {
+        let listen_addr = loop {
+            if let Ok(Some(addr)) = handle.local_addr().await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Connect WITHOUT DRDYNVC -> server must automatically fall back to static `RDPSND`.
+        let mut client_cfg = make_client_config("android", password, Some("LEGACY-RDP"), true);
+        client_cfg.audio_playback_mode = Some(AudioPlaybackMode::Client);
+
+        let audio_spy = Arc::new(Mutex::new(AudioSpyState::default()));
+        let tcp = TcpStream::connect(listen_addr).await.unwrap();
+        let client_addr = tcp.local_addr().unwrap();
+        let mut framed = TokioFramed::new(tcp);
+        let mut connector = ClientConnector::new(client_cfg, client_addr).with_static_channel(
+            RdpsndClient::new(Box::new(SpyRdpsndClientHandler::new(audio_spy.clone()))),
+        );
+
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .unwrap();
+        let tcp_stream = framed.into_inner_no_leftover();
+        let (tls_stream, server_cert) =
+            ironrdp_tls::upgrade(tcp_stream, "localhost").await.unwrap();
+        let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+            .unwrap()
+            .to_vec();
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut tls_framed = TokioFramed::new(tls_stream);
+        let outcome = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut tls_framed,
+            &mut NoopNetworkClient,
+            ServerName::new("localhost"),
+            server_pub_key,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut conn_res = match outcome {
+            ConnectionOutcome::Connected(res) => res,
+            ConnectionOutcome::Redirected(_) => panic!("unexpected redirect"),
+        };
+
+        let mut saw_pointer = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if audio_spy.lock().unwrap().waves_received >= 4 {
+                break;
+            }
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(250), tls_framed.read_pdu()).await
+            {
+                process_egfx_session_pdu(
+                    &mut tls_framed,
+                    &mut conn_res,
+                    &mut saw_pointer,
+                    action,
+                    &bytes,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        {
+            let st = audio_spy.lock().unwrap();
+            assert!(
+                st.waves_received >= 4,
+                "expected static RDPSND fallback waves when DRDYNVC is absent, got {st:?}"
+            );
+            assert_eq!(st.last_format, Some((48_000, 2, 16)));
+            assert_eq!(st.last_wave_len, 3840);
+        }
+
+        drop(tls_framed);
+        let _ = handle.quit("rdpsnd static fallback e2e complete");
+        let _ = stop_tx.send(());
+    };
+
+    tokio::select! {
+        res = server.run() => res.unwrap(),
+        _ = async {
+            client_flow.await;
+            let _ = stop_rx.await;
+        } => {}
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires live Android rdpsd endpoint in RDPS_LIVE_ADDR"]
+async fn live_target_rdpsnd_smoke() {
+    let addr: SocketAddr = std::env::var("RDPS_LIVE_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:3389".to_string())
+        .parse()
+        .expect("invalid RDPS_LIVE_ADDR");
+    let user = std::env::var("RDPS_LIVE_USER").unwrap_or_else(|_| "android".to_string());
+    let pass = std::env::var("RDPS_LIVE_PASS").expect("set RDPS_LIVE_PASS");
+
+    let mut client_cfg = make_client_config(&user, &pass, Some("WIN11-AUDIO"), true);
+    client_cfg.audio_playback_mode = Some(AudioPlaybackMode::Client);
+
+    let audio_spy = Arc::new(Mutex::new(AudioSpyState::default()));
+    let rdpsnd_dvc = RdpsndDvc::new(Box::new(SpyRdpsndClientHandler::new(audio_spy.clone())));
+    let drdynvc = DrdynvcClient::new().with_dynamic_channel(rdpsnd_dvc);
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let client_addr = tcp.local_addr().unwrap();
+    let mut framed = TokioFramed::new(tcp);
+    let mut connector = ClientConnector::new(client_cfg, client_addr)
+        .with_static_channel(drdynvc)
+        .with_static_channel(RdpsndClient::new(Box::new(SpyRdpsndClientHandler::new(
+            audio_spy.clone(),
+        ))));
+
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .unwrap();
+    let tcp_stream = framed.into_inner_no_leftover();
+    let (tls_stream, server_cert) = ironrdp_tls::upgrade(tcp_stream, "localhost").await.unwrap();
+    let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+        .unwrap()
+        .to_vec();
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut tls_framed = TokioFramed::new(tls_stream);
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut tls_framed,
+        &mut NoopNetworkClient,
+        ServerName::new("localhost"),
+        server_pub_key,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut conn_res = match outcome {
+        ConnectionOutcome::Connected(res) => res,
+        ConnectionOutcome::Redirected(_) => panic!("unexpected redirect"),
+    };
+
+    let mut saw_pointer = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if audio_spy.lock().unwrap().waves_received >= 5 {
+            break;
+        }
+        if let Ok(Ok((action, bytes))) =
+            tokio::time::timeout(Duration::from_millis(250), tls_framed.read_pdu()).await
+        {
+            process_egfx_session_pdu(
+                &mut tls_framed,
+                &mut conn_res,
+                &mut saw_pointer,
+                action,
+                &bytes,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let st = audio_spy.lock().unwrap();
+    println!("LIVE RDPSND AUDIO SMOKE: {st:?}");
+    assert!(
+        st.waves_received >= 1,
+        "expected live Android REMOTE_SUBMIX PCM waves over RDPSND, got {st:?}"
+    );
 }

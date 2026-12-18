@@ -46,6 +46,7 @@ enum ControlRequest {
         android_cursor: Option<bool>,
         client_cursor: Option<bool>,
         turn_screen_off: Option<bool>,
+        audio_enabled: Option<bool>,
         autostart: Option<bool>,
         port: Option<u16>,
         fps: Option<u32>,
@@ -195,6 +196,7 @@ async fn dispatch_request(
             android_cursor,
             client_cursor,
             turn_screen_off,
+            audio_enabled,
             autostart,
             port,
             fps,
@@ -223,6 +225,9 @@ async fn dispatch_request(
             }
             if let Some(v) = turn_screen_off {
                 cfg.turn_screen_off = v;
+            }
+            if let Some(v) = audio_enabled {
+                cfg.audio_enabled = v;
             }
             if let Some(v) = autostart {
                 cfg.autostart = v;
@@ -282,6 +287,7 @@ async fn dispatch_request(
                  smart sizing:i:1\r\n\
                  desktopwidth:i:1280\r\n\
                  desktopheight:i:720\r\n\
+                 audiomode:i:0\r\n\
                  screen mode id:i:1\r\n",
                 port = cfg.port,
                 user = cfg.username.trim(),

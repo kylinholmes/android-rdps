@@ -27,6 +27,7 @@ ironrdp-displaycontrol = { version = "0.11", default-features = false }
 ironrdp-dvc = { version = "0.10", default-features = false }
 ironrdp-egfx = { version = "0.5", default-features = false }
 ironrdp-pdu = { version = "0.11", default-features = false }
+ironrdp-rdpsnd = { version = "0.11", default-features = false }
 ironrdp-server = { version = "0.14", default-features = false, features = ["rustls-ring", "egfx", "helper"] }
 ironrdp-svc = { version = "0.10", default-features = false }
 libc = "0.2"

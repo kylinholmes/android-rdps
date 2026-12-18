@@ -87,11 +87,18 @@ pub struct RgbaFramePacket {
 }
 
 #[derive(Debug, Clone)]
+pub struct AudioPcmPacket {
+    pub pts_us: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone)]
 pub enum SessionEvent {
     DisplayChanged(DisplayInfoSnapshot),
     ClipboardChanged(String),
     AvcFrame(AvcFramePacket),
     RgbaFrame(RgbaFramePacket),
+    AudioPcm(AudioPcmPacket),
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +144,11 @@ pub enum ControlCommand {
     SetClipboard {
         text: String,
     },
+    StartAudio {
+        sample_rate: u32,
+        channels: u16,
+    },
+    StopAudio,
     Stop,
 }
 
@@ -189,6 +201,7 @@ pub struct SessionBridge {
     display_rx: mpsc::Receiver<DisplayInfoSnapshot>,
     clipboard_rx: mpsc::Receiver<String>,
     avc_rx: mpsc::Receiver<AvcFramePacket>,
+    audio_rx: mpsc::Receiver<AudioPcmPacket>,
     frame_rx: watch::Receiver<Option<RgbaFramePacket>>,
     _shutdown_tx: oneshot::Sender<()>,
 }
@@ -282,6 +295,17 @@ impl SessionBridge {
             .try_send(ControlCommand::SetClipboard { text });
     }
 
+    pub fn start_audio(&self, sample_rate: u32, channels: u16) {
+        let _ = self.control_tx.try_send(ControlCommand::StartAudio {
+            sample_rate,
+            channels,
+        });
+    }
+
+    pub fn stop_audio(&self) {
+        let _ = self.control_tx.try_send(ControlCommand::StopAudio);
+    }
+
     pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         self.control_tx
             .send(ControlCommand::StartRgba { width, height, fps })
@@ -304,6 +328,9 @@ impl SessionBridge {
             }
             maybe_clip = self.clipboard_rx.recv() => {
                 maybe_clip.map(SessionEvent::ClipboardChanged)
+            }
+            maybe_audio = self.audio_rx.recv() => {
+                maybe_audio.map(SessionEvent::AudioPcm)
             }
             maybe_avc = self.avc_rx.recv() => {
                 maybe_avc.map(SessionEvent::AvcFrame)
@@ -333,6 +360,7 @@ impl SessionBridge {
         let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
         let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(16);
         let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioPcmPacket>(24);
         let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -345,6 +373,10 @@ impl SessionBridge {
             }
 
             let mut mode = MockMode::Idle;
+            let mut audio_cfg: Option<(u32, u16)> = None;
+            let mut audio_tick_idx: u64 = 0;
+            let mut audio_interval = tokio::time::interval(Duration::from_millis(20));
+            audio_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut force_idr = true;
             let mut avc_seq: u64 = 0;
             let mut cur_disp = initial_display;
@@ -379,11 +411,19 @@ impl SessionBridge {
                                     let _ = clipboard_tx.try_send(rest.to_string());
                                 }
                             }
+                            Some(ControlCommand::StartAudio { sample_rate, channels }) => {
+                                audio_cfg = Some((sample_rate.max(8000), channels.clamp(1, 2)));
+                                audio_tick_idx = 0;
+                            }
+                            Some(ControlCommand::StopAudio) => {
+                                audio_cfg = None;
+                            }
                             Some(ControlCommand::SetCursor { .. })
                             | Some(ControlCommand::SetScreenOff { .. })
                             | Some(ControlCommand::SetBitrate { .. }) => {}
                             Some(ControlCommand::Stop) => {
                                 mode = MockMode::Idle;
+                                audio_cfg = None;
                             }
                             None => break,
                         }
@@ -393,6 +433,16 @@ impl SessionBridge {
                             cur_disp.rotation = (cur_disp.rotation + 1) & 3;
                             std::mem::swap(&mut cur_disp.logical_width, &mut cur_disp.logical_height);
                             let _ = display_tx.send(cur_disp).await;
+                        }
+                    }
+                    _ = audio_interval.tick(), if audio_cfg.is_some() => {
+                        if let Some((sr, ch)) = audio_cfg {
+                            audio_tick_idx = audio_tick_idx.wrapping_add(1);
+                            let pcm = generate_mock_pcm_20ms(sr, ch, audio_tick_idx);
+                            let _ = audio_tx.try_send(AudioPcmPacket {
+                                pts_us: audio_tick_idx * 20_000,
+                                data: Bytes::from(pcm),
+                            });
                         }
                     }
                     _ = interval.tick(), if !matches!(mode, MockMode::Idle) => {
@@ -437,6 +487,7 @@ impl SessionBridge {
             display_rx,
             clipboard_rx,
             avc_rx,
+            audio_rx,
             frame_rx,
             _shutdown_tx: shutdown_tx,
         }
@@ -575,6 +626,23 @@ fn generate_mock_rgba_frame(width: u32, height: u32, tick: u64) -> Vec<u8> {
         }
     }
     buf
+}
+
+/// Generates a 20ms signed 16-bit little-endian 440 Hz sine wave PCM chunk for mock/E2E testing.
+fn generate_mock_pcm_20ms(sample_rate: u32, channels: u16, tick: u64) -> Vec<u8> {
+    let ch = channels.clamp(1, 2) as usize;
+    let frames = (sample_rate / 50).max(1) as usize;
+    let mut out = Vec::with_capacity(frames * ch * 2);
+    let base_frame = tick.saturating_sub(1) * (frames as u64);
+    let omega = 2.0 * std::f64::consts::PI * 440.0 / (sample_rate.max(8000) as f64);
+    for i in 0..frames {
+        let sample = (((base_frame + i as u64) as f64 * omega).sin() * 8192.0) as i16;
+        let bytes = sample.to_le_bytes();
+        for _ in 0..ch {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -768,6 +836,7 @@ async fn spawn_android_session_once(
     let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
     let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(16);
     let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioPcmPacket>(24);
     let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -792,6 +861,8 @@ async fn spawn_android_session_once(
                         | ControlCommand::SetScreenOff { .. }
                         | ControlCommand::SetBitrate { .. }
                         | ControlCommand::SetClipboard { .. }
+                        | ControlCommand::StartAudio { .. }
+                        | ControlCommand::StopAudio
                         | ControlCommand::Stop => {}
                     }
                     let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
@@ -919,6 +990,14 @@ async fn spawn_android_session_once(
                         }
                     }
                 }
+                MsgType::AudioPcm => {
+                    if !payload.is_empty() {
+                        let _ = audio_tx.try_send(AudioPcmPacket {
+                            pts_us: hdr.pts_us,
+                            data: Bytes::from(payload),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -970,6 +1049,7 @@ async fn spawn_android_session_once(
         display_rx,
         clipboard_rx,
         avc_rx,
+        audio_rx,
         frame_rx,
         _shutdown_tx: shutdown_tx,
     })

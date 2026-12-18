@@ -23,6 +23,7 @@ data class RdpsStatusSnapshot(
     val androidCursor: Boolean = true,
     val clientCursor: Boolean = true,
     val turnScreenOff: Boolean = false,
+    val audioEnabled: Boolean = true,
     val fps: Int = 0,
     val bitrateKbps: Int = 0,
     val inputBackend: String = "auto",
@@ -218,6 +219,7 @@ object RdpsRootBridge {
         androidCursor: Boolean,
         clientCursor: Boolean,
         turnScreenOff: Boolean,
+        audioEnabled: Boolean,
         autostart: Boolean,
         port: Int,
         fps: Int,
@@ -238,6 +240,7 @@ object RdpsRootBridge {
             .put("android_cursor", androidCursor)
             .put("client_cursor", clientCursor)
             .put("turn_screen_off", turnScreenOff)
+            .put("audio_enabled", audioEnabled)
             .put("autostart", autostart)
             .put("port", safePort)
             .put("fps", safeFps)
@@ -258,6 +261,7 @@ object RdpsRootBridge {
                 "--set-android-cursor", androidCursor.toString(),
                 "--set-client-cursor", clientCursor.toString(),
                 "--set-turn-screen-off", turnScreenOff.toString(),
+                "--set-audio", audioEnabled.toString(),
                 "--set-autostart", autostart.toString(),
                 "--set-port", safePort.toString(),
                 "--set-fps", safeFps.toString(),
@@ -280,6 +284,7 @@ object RdpsRootBridge {
             append(" --set-android-cursor ").append(androidCursor)
             append(" --set-client-cursor ").append(clientCursor)
             append(" --set-turn-screen-off ").append(turnScreenOff)
+            append(" --set-audio ").append(audioEnabled)
             append(" --set-autostart ").append(autostart)
             append(" --set-port ").append(safePort)
             append(" --set-fps ").append(safeFps)
@@ -382,6 +387,7 @@ object RdpsRootBridge {
             androidCursor = j.optBoolean("android_cursor", true),
             clientCursor = j.optBoolean("client_cursor", true),
             turnScreenOff = j.optBoolean("turn_screen_off", false),
+            audioEnabled = j.optBoolean("audio_enabled", true),
             fps = j.optInt("fps", 0),
             bitrateKbps = j.optInt("bitrate_kbps", 0),
             inputBackend = j.optString("input_backend", "auto"),

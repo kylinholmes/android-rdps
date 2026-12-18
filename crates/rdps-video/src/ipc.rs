@@ -15,6 +15,7 @@ pub enum MsgType {
     EventJson = 2,
     VideoAu = 3,
     InputCmd = 4,
+    AudioPcm = 5,
 }
 
 impl TryFrom<u16> for MsgType {
@@ -26,6 +27,7 @@ impl TryFrom<u16> for MsgType {
             2 => Ok(Self::EventJson),
             3 => Ok(Self::VideoAu),
             4 => Ok(Self::InputCmd),
+            5 => Ok(Self::AudioPcm),
             other => Err(IpcError::UnknownMsgType(other)),
         }
     }

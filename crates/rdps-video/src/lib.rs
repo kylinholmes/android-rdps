@@ -8,6 +8,7 @@ pub use ipc::{
     IPC_VERSION, MsgType, inspect_annex_b,
 };
 pub use session_bridge::{
-    AvcFramePacket, ControlCommand, DisplayInfoSnapshot, InputCommand, InputCommandSender,
-    RgbaFramePacket, SessionBridge, SessionEvent, SessionSourceConfig, wait_for_helpers_exit,
+    AudioPcmPacket, AvcFramePacket, ControlCommand, DisplayInfoSnapshot, InputCommand,
+    InputCommandSender, RgbaFramePacket, SessionBridge, SessionEvent, SessionSourceConfig,
+    wait_for_helpers_exit,
 };

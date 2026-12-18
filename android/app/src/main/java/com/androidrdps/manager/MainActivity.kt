@@ -130,6 +130,7 @@ private fun RdpsAppShell() {
                     androidCursor = next.androidCursor,
                     clientCursor = next.clientCursor,
                     turnScreenOff = next.turnScreenOff,
+                    audioEnabled = next.audioEnabled,
                     autostart = next.autostart,
                     port = next.port,
                     fps = next.fps,

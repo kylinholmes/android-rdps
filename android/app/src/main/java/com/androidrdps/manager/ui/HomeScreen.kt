@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Home
@@ -255,10 +256,22 @@ fun HomeScreen(
                     )
                 )
 
-                // Daily display & cursor controls (zero duplication — no separate Display tab!)
-                SectionHeading("显示与光标")
+                // Daily display, audio & cursor controls (zero duplication — no separate Display tab!)
+                SectionHeading("显示、音频与光标")
                 SegmentedColumn(
                     items = listOf(
+                        {
+                            SegmentedSwitchRow(
+                                icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                                title = "系统音频转发 (RDPSND)",
+                                subtitle = "通过标准 RDP 通道将手机声音实时传到电脑，关闭恢复手机外放",
+                                checked = status.audioEnabled,
+                                enabled = !busy,
+                                onCheckedChange = { checked ->
+                                    onUpdateConfig { copy(audioEnabled = checked) }
+                                },
+                            )
+                        },
                         {
                             SegmentedSwitchRow(
                                 icon = Icons.Rounded.Mouse,

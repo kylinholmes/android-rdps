@@ -33,6 +33,7 @@ public final class SessionWorker {
     private static final short MSG_EVENT_JSON = 2;
     private static final short MSG_VIDEO_AU = 3;
     private static final short MSG_INPUT_CMD = 4;
+    private static final short MSG_AUDIO_PCM = 5;
 
     private static final int FLAG_KEYFRAME = 1 << 0;
     private static final int FLAG_RAW_RGBA = 1 << 4;
@@ -50,6 +51,7 @@ public final class SessionWorker {
     private InputBridge inputBridge;
     private CursorOverlay cursorOverlay;
     private ClipboardHelper clipboardHelper;
+    private volatile AudioCapture audioCapture;
     private volatile DisplayCapture.DisplaySnapshot currentDisplay;
     private Thread captureThread;
     private volatile AvcEncoder.StreamingSession activeAvcSession;
@@ -102,6 +104,10 @@ public final class SessionWorker {
             running.set(false);
             try {
                 overlayForHook.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                stopAudioCapture();
             } catch (Throwable ignored) {
             }
             try {
@@ -170,6 +176,7 @@ public final class SessionWorker {
             if (clipboardHelper != null) {
                 clipboardHelper.close();
             }
+            stopAudioCapture();
             cancelActiveTouchIfNeeded();
             // Restore physical display power & rotation before stopping MediaCodec
             // (stopCapture can take ~200-500ms), ensuring clean state even under fast disconnect.
@@ -250,8 +257,41 @@ public final class SessionWorker {
                     clipboardHelper.writePrimaryText(text);
                 }
             }
+        } else if ("start_audio".equals(cmd)) {
+            int sampleRate = extractJsonInt(json, "sample_rate", 48000);
+            int channels = extractJsonInt(json, "channels", 2);
+            startAudioCapture(sampleRate, channels);
+        } else if ("stop_audio".equals(cmd)) {
+            stopAudioCapture();
         } else if ("stop".equals(cmd)) {
+            stopAudioCapture();
             stopCapture();
+        }
+    }
+
+    private synchronized void startAudioCapture(int sampleRate, int channels) {
+        stopAudioCapture();
+        AudioCapture cap = new AudioCapture(sampleRate, channels, (ptsUs, pcm, len) -> {
+            if (!running.get()) {
+                return;
+            }
+            try {
+                writeFrame(MSG_AUDIO_PCM, ptsUs, 0, pcm, len);
+            } catch (Throwable ignored) {
+            }
+        });
+        audioCapture = cap;
+        cap.start();
+    }
+
+    private synchronized void stopAudioCapture() {
+        AudioCapture cap = audioCapture;
+        audioCapture = null;
+        if (cap != null) {
+            try {
+                cap.close();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -1048,17 +1088,21 @@ public final class SessionWorker {
     }
 
     private void writeFrame(short msgType, long ptsUs, int flags, byte[] payload) throws Exception {
+        writeFrame(msgType, ptsUs, flags, payload, payload.length);
+    }
+
+    private void writeFrame(short msgType, long ptsUs, int flags, byte[] payload, int len) throws Exception {
         ByteBuffer hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
         hdr.putInt(IPC_MAGIC);
         hdr.putShort(IPC_VERSION);
         hdr.putShort(msgType);
         hdr.putLong(ptsUs);
         hdr.putInt(flags);
-        hdr.putInt(payload.length);
+        hdr.putInt(len);
         synchronized (writeLock) {
             out.write(hdr.array());
-            if (payload.length > 0) {
-                out.write(payload);
+            if (len > 0) {
+                out.write(payload, 0, len);
             }
             out.flush();
         }

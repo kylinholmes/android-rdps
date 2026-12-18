@@ -15,6 +15,7 @@ ironrdp-displaycontrol.workspace = true
 ironrdp-dvc.workspace = true
 ironrdp-egfx.workspace = true
 ironrdp-pdu.workspace = true
+ironrdp-rdpsnd.workspace = true
 ironrdp-server.workspace = true
 ironrdp-svc.workspace = true
 rcgen.workspace = true
