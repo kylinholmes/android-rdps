@@ -2730,6 +2730,7 @@ dependencies = [
  "rdps-input",
  "rdps-server",
  "rdps-video",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

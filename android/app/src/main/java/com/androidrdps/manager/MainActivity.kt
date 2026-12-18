@@ -163,6 +163,13 @@ private fun RdpsManagerScreen() {
                         else "未运行 · ${status.localIpv4}:${status.port}",
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                    if (status.controlChannel.isNotBlank()) {
+                        Text(
+                            "控制通道: ${status.controlChannel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     if (status.tlsSha256.isNotBlank()) {
                         Text(
                             "TLS SHA-256: ${status.tlsSha256}",

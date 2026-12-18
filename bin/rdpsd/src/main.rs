@@ -1,3 +1,5 @@
+mod control;
+
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -365,6 +367,8 @@ async fn run_foreground_supervisor(cli: &Cli) -> Result<()> {
 
     let pid_file = RdpsConfig::pid_file_path(&cli.config);
     let _pid_guard = write_pid_file(&pid_file);
+
+    control::spawn_local_control_server(cli.config.clone(), cli.helper_dex.clone());
 
     loop {
         let cfg = RdpsConfig::load_or_default(&cli.config)?;
@@ -827,7 +831,89 @@ fn init_tracing(level: &str) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-fn parse_canvas_mode_arg(raw: &str) -> Result<CanvasMode> {
+pub(crate) fn build_status_json(config_path: &Path) -> Result<serde_json::Value> {
+    let cfg = RdpsConfig::load_or_default(config_path)?;
+    let pid = query_running_daemon_pid(config_path).or_else(|| Some(std::process::id()));
+    let running = pid.is_some();
+    let creds_ok = cfg.is_credentials_configured();
+
+    let (sha256_fp, sha1_fp) = if cfg.tls_cert.exists() && cfg.tls_key.exists() {
+        match ServerTlsIdentity::load_or_generate(&cfg.tls_cert, &cfg.tls_key) {
+            Ok(tls) => (Some(tls.sha256_fingerprint), Some(tls.sha1_fingerprint)),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(serde_json::json!({
+        "running": running,
+        "pid": pid,
+        "autostart": cfg.autostart,
+        "credentials_configured": creds_ok,
+        "standby": running && !creds_ok,
+        "bind_addr": cfg.bind_addr,
+        "port": cfg.port,
+        "username": cfg.username,
+        "canvas_mode": cfg.canvas_mode,
+        "fps": cfg.fps,
+        "bitrate_kbps": cfg.bitrate_kbps,
+        "turn_screen_off": cfg.turn_screen_off,
+        "input_backend": cfg.input_backend,
+        "android_cursor": cfg.android_cursor,
+        "client_cursor": cfg.client_cursor,
+        "mouse_back_button": cfg.mouse_back_button,
+        "shortcut_back": cfg.shortcut_back,
+        "shortcut_home": cfg.shortcut_home,
+        "shortcut_recents": cfg.shortcut_recents,
+        "rotation_shortcut": cfg.rotation_shortcut,
+        "sha256_fingerprint": sha256_fp,
+        "sha1_fingerprint": sha1_fp,
+    }))
+}
+
+pub(crate) async fn execute_probe_for_control(
+    helper_dex: Option<&Path>,
+    cfg: &RdpsConfig,
+) -> SystemProbeReport {
+    let dummy_cli = Cli {
+        config: PathBuf::from(DEFAULT_CONFIG_PATH),
+        helper_dex: helper_dex.map(Path::to_path_buf),
+        daemon: false,
+        boot_start: false,
+        reload: false,
+        stop: false,
+        status: false,
+        check_config: false,
+        hash_password: false,
+        set_password: false,
+        user: None,
+        set_canvas_mode: None,
+        set_android_cursor: None,
+        set_client_cursor: None,
+        set_port: None,
+        set_fps: None,
+        set_bitrate: None,
+        set_turn_screen_off: None,
+        set_autostart: None,
+        set_input_backend: None,
+        set_shortcut_back: None,
+        set_shortcut_home: None,
+        set_shortcut_recents: None,
+        set_rotation_shortcut: None,
+        export_rdp: None,
+        export_rdp_host: "127.0.0.1".to_string(),
+        fingerprint: false,
+        export_cert: None,
+        probe: true,
+        json: false,
+        allow_sw: true,
+        mock_source: false,
+    };
+    execute_probe(&dummy_cli, cfg).await
+}
+
+pub(crate) fn parse_canvas_mode_arg(raw: &str) -> Result<CanvasMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "client" => Ok(CanvasMode::Client),
         "device" => Ok(CanvasMode::Device),
@@ -835,7 +921,7 @@ fn parse_canvas_mode_arg(raw: &str) -> Result<CanvasMode> {
     }
 }
 
-fn parse_input_backend_arg(raw: &str) -> Result<InputBackendPolicy> {
+pub(crate) fn parse_input_backend_arg(raw: &str) -> Result<InputBackendPolicy> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(InputBackendPolicy::Auto),
         "input_manager" | "inputmanager" => Ok(InputBackendPolicy::InputManager),
