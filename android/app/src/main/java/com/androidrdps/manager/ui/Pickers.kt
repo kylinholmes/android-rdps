@@ -68,21 +68,23 @@ data class EnumChoice<T>(
 
 object RdpsEnumChoices {
     val canvasModes = listOf(
-        EnumChoice("device", "Device 紧凑窗口（推荐）", "零黑边，按手机屏幕比例 1:1 自适应缩放", "Device"),
+        EnumChoice("device", "Device 紧凑窗口（默认 / 推荐）", "零黑边，按手机屏幕比例 1:1 自适应缩放", "Device"),
         EnumChoice("client", "Client 自适应窗口", "随 mstsc 窗口自由缩放，适合全屏或分屏", "Client"),
     )
 
     val fpsOptions = listOf(
+        EnumChoice(0, "Auto 自动（推荐）", "真机硬编自动 60 FPS，软编自动 30 FPS", "Auto"),
         EnumChoice(30, "30 FPS（省电）", "低发热与低带宽，日常文字操作足够", "30"),
-        EnumChoice(60, "60 FPS（推荐 / 流畅）", "丝滑滑动与动画体验", "60"),
+        EnumChoice(60, "60 FPS（流畅）", "丝滑滑动与动画体验", "60"),
         EnumChoice(90, "90 FPS（高刷）", "适合高刷真机硬件编码器", "90"),
         EnumChoice(120, "120 FPS（极速）", "高负载，仅推荐旗舰硬件编码器", "120"),
     )
 
     val bitrateOptions = listOf(
+        EnumChoice(0, "Auto 动态自适应（推荐）", "实时监测网络拥塞自动升降码率（4M–16M，不断流）", "Auto"),
         EnumChoice(8000, "8 Mbps（低带宽）", "适合远程 / 弱网环境", "8M"),
         EnumChoice(12000, "12 Mbps（均衡）", "清晰度与带宽平衡", "12M"),
-        EnumChoice(16000, "16 Mbps（推荐 / 高清）", "文字锐利，局域网与 USB 最佳默认", "16M"),
+        EnumChoice(16000, "16 Mbps（高清）", "文字锐利，局域网与 USB 高清定频", "16M"),
         EnumChoice(24000, "24 Mbps（超清）", "真机硬编高码率，细节极佳", "24M"),
     )
 
@@ -96,6 +98,29 @@ object RdpsEnumChoices {
         EnumChoice("input_manager", "InputManager", "免 Root 可用，原生坐标与滚轮", "IM"),
         EnumChoice("uinput", "uinput 内核虚拟设备", "需 Root，适合拦截模拟点击的魔改 ROM", "Root"),
     )
+
+    fun formatFpsTile(fps: Int): String = if (fps == 0) "Auto" else "$fps FPS"
+
+    fun formatBitrateTile(kbps: Int): String = when {
+        kbps == 0 -> "Auto"
+        kbps >= 1000 && kbps % 1000 == 0 -> "${kbps / 1000}M"
+        else -> "${kbps}k"
+    }
+
+    fun formatInputBackend(raw: String): String = when (raw) {
+        "auto" -> "Auto"
+        "input_manager" -> "InputManager"
+        "uinput" -> "uinput"
+        else -> raw
+    }
+
+    fun formatShortcutDisplay(spec: String): String {
+        val clean = spec.trim()
+        if (clean.isEmpty() || clean.equals("none", ignoreCase = true) || clean.equals("disabled", ignoreCase = true)) {
+            return "已禁用"
+        }
+        return clean.split('|', ',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString("  ·  ")
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

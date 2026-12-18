@@ -21,8 +21,8 @@ data class RdpsStatusSnapshot(
     val androidCursor: Boolean = true,
     val clientCursor: Boolean = true,
     val turnScreenOff: Boolean = false,
-    val fps: Int = 30,
-    val bitrateKbps: Int = 16000,
+    val fps: Int = 0,
+    val bitrateKbps: Int = 0,
     val inputBackend: String = "auto",
     val shortcutBack: String = "Esc|Alt+Left|F1",
     val shortcutHome: String = "Win|Ctrl+Alt+H|Alt+Home|F2",
@@ -158,6 +158,8 @@ object RdpsRootBridge {
         shortcutRecents: String,
         rotationShortcut: String,
     ): CmdResult {
+        val safeFps = if (fps == 0) 0 else fps.coerceIn(1, 120)
+        val safeBitrate = if (bitrateKbps == 0) 0 else bitrateKbps.coerceIn(200, 100000)
         val req = JSONObject()
             .put("op", "set_config")
             .put("canvas_mode", canvasMode)
@@ -166,8 +168,8 @@ object RdpsRootBridge {
             .put("turn_screen_off", turnScreenOff)
             .put("autostart", autostart)
             .put("port", port.coerceIn(1, 65535))
-            .put("fps", fps.coerceIn(1, 120))
-            .put("bitrate_kbps", bitrateKbps.coerceIn(200, 100000))
+            .put("fps", safeFps)
+            .put("bitrate_kbps", safeBitrate)
             .put("input_backend", inputBackend)
             .put("shortcut_back", shortcutBack)
             .put("shortcut_home", shortcutHome)
@@ -187,8 +189,8 @@ object RdpsRootBridge {
             append(" --set-turn-screen-off ").append(turnScreenOff)
             append(" --set-autostart ").append(autostart)
             append(" --set-port ").append(port.coerceIn(1, 65535))
-            append(" --set-fps ").append(fps.coerceIn(1, 120))
-            append(" --set-bitrate ").append(bitrateKbps.coerceIn(200, 100000))
+            append(" --set-fps ").append(safeFps)
+            append(" --set-bitrate ").append(safeBitrate)
             append(" --set-input-backend ").append(shellSingleQuote(inputBackend))
             append(" --set-shortcut-back ").append(shellSingleQuote(shortcutBack))
             append(" --set-shortcut-home ").append(shellSingleQuote(shortcutHome))

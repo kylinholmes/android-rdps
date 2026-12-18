@@ -17,12 +17,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -80,6 +87,7 @@ fun HomeScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var showPowerMenu by remember { mutableStateOf(false) }
     var quickPicker by remember { mutableStateOf<HomeQuickPicker?>(null) }
+    var activeShortcutSheet by remember { mutableStateOf<ShortcutSheetRequest?>(null) }
 
     Column(
         modifier = Modifier
@@ -197,19 +205,19 @@ fun HomeScreen(
                     }
                 }
 
-                // 3-column Expressive Stat Tiles (tap directly to switch core enums in-place!)
+                // 3-column Expressive Enum Tiles (tap directly to switch FPS / Bitrate / Canvas Mode)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ExpressiveStatTile(
-                        value = "${status.fps} FPS",
+                        value = RdpsEnumChoices.formatFpsTile(status.fps),
                         label = "目标帧率",
                         onClick = { if (!busy) quickPicker = HomeQuickPicker.FPS },
                         modifier = Modifier.weight(1f),
                     )
                     ExpressiveStatTile(
-                        value = "${status.bitrateKbps / 1000}M",
+                        value = RdpsEnumChoices.formatBitrateTile(status.bitrateKbps),
                         label = "编码码率",
                         onClick = { if (!busy) quickPicker = HomeQuickPicker.BITRATE },
                         modifier = Modifier.weight(1f),
@@ -222,7 +230,7 @@ fun HomeScreen(
                     )
                 }
 
-                // Clean connection-only SpecSheet (all diagnostic / certificate / export tools live in Settings)
+                // Connection details
                 SpecSheetCard(
                     rows = listOf(
                         SpecRow(
@@ -240,6 +248,120 @@ fun HomeScreen(
                             },
                             onClick = onOpenPasswordDialog,
                         ),
+                    )
+                )
+
+                // Daily display & cursor controls (zero duplication — no separate Display tab!)
+                SectionHeading("显示与光标")
+                SegmentedColumn(
+                    items = listOf(
+                        {
+                            SegmentedSwitchRow(
+                                icon = Icons.Rounded.Mouse,
+                                title = "安卓流内光标",
+                                subtitle = "顶层无障碍光标，实时可见且不拦截点击",
+                                checked = status.androidCursor,
+                                enabled = !busy,
+                                onCheckedChange = { checked ->
+                                    onUpdateConfig { copy(androidCursor = checked) }
+                                },
+                            )
+                        },
+                        {
+                            SegmentedSwitchRow(
+                                icon = Icons.Rounded.DesktopWindows,
+                                title = "Windows 本地光标",
+                                subtitle = "在 mstsc 窗口内保留 0ms 本地鼠标指针",
+                                checked = status.clientCursor,
+                                enabled = !busy,
+                                onCheckedChange = { checked ->
+                                    onUpdateConfig { copy(clientCursor = checked) }
+                                },
+                            )
+                        },
+                        {
+                            SegmentedSwitchRow(
+                                icon = Icons.Rounded.Bedtime,
+                                title = "会话期间关闭物理屏幕",
+                                subtitle = "连入时熄灭手机屏幕省电防烧屏，断开自动亮屏",
+                                checked = status.turnScreenOff,
+                                enabled = !busy,
+                                onCheckedChange = { checked ->
+                                    onUpdateConfig { copy(turnScreenOff = checked) }
+                                },
+                            )
+                        },
+                    )
+                )
+
+                // Three-button navigation & rotation shortcuts
+                SectionHeading("三大金刚与旋转快捷键")
+                SegmentedColumn(
+                    items = listOf(
+                        {
+                            SegmentedActionRow(
+                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                title = "返回 (Back)",
+                                subtitle = RdpsEnumChoices.formatShortcutDisplay(status.shortcutBack),
+                                enabled = !busy,
+                                onClick = {
+                                    activeShortcutSheet = ShortcutSheetRequest(
+                                        title = "返回 (Back) 快捷键",
+                                        currentSpec = status.shortcutBack,
+                                        presets = listOf("Esc", "Alt", "Alt+Left", "F1", "Backspace"),
+                                        onConfirm = { spec -> onUpdateConfig { copy(shortcutBack = spec) } },
+                                    )
+                                },
+                            )
+                        },
+                        {
+                            SegmentedActionRow(
+                                icon = Icons.Rounded.Home,
+                                title = "主页 (Home)",
+                                subtitle = RdpsEnumChoices.formatShortcutDisplay(status.shortcutHome),
+                                enabled = !busy,
+                                onClick = {
+                                    activeShortcutSheet = ShortcutSheetRequest(
+                                        title = "主页 (Home) 快捷键",
+                                        currentSpec = status.shortcutHome,
+                                        presets = listOf("Win", "Alt", "Alt+Home", "Ctrl+Alt+H", "F2"),
+                                        onConfirm = { spec -> onUpdateConfig { copy(shortcutHome = spec) } },
+                                    )
+                                },
+                            )
+                        },
+                        {
+                            SegmentedActionRow(
+                                icon = Icons.Rounded.ViewCarousel,
+                                title = "多任务 (Recents)",
+                                subtitle = RdpsEnumChoices.formatShortcutDisplay(status.shortcutRecents),
+                                enabled = !busy,
+                                onClick = {
+                                    activeShortcutSheet = ShortcutSheetRequest(
+                                        title = "多任务 (Recents) 快捷键",
+                                        currentSpec = status.shortcutRecents,
+                                        presets = listOf("Menu", "Alt+Up", "Ctrl+Alt+Tab", "F3", "Tab"),
+                                        onConfirm = { spec -> onUpdateConfig { copy(shortcutRecents = spec) } },
+                                    )
+                                },
+                            )
+                        },
+                        {
+                            SegmentedActionRow(
+                                icon = Icons.Rounded.ScreenRotation,
+                                title = "横竖屏无缝切换",
+                                subtitle = RdpsEnumChoices.formatShortcutDisplay(status.rotationShortcut),
+                                enabled = !busy,
+                                onClick = {
+                                    activeShortcutSheet = ShortcutSheetRequest(
+                                        title = "横竖屏切换快捷键",
+                                        currentSpec = status.rotationShortcut,
+                                        presets = listOf("F4", "Ctrl+Alt+Shift+R", "Alt+R", "F11"),
+                                        onConfirm = { spec -> onUpdateConfig { copy(rotationShortcut = spec) } },
+                                    )
+                                },
+                            )
+                        },
                     )
                 )
 
@@ -274,6 +396,13 @@ fun HomeScreen(
         )
 
         null -> {}
+    }
+
+    activeShortcutSheet?.let { req ->
+        ShortcutPickerSheet(
+            request = req,
+            onDismiss = { activeShortcutSheet = null },
+        )
     }
 }
 

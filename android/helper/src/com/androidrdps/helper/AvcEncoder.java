@@ -94,6 +94,16 @@ public final class AvcEncoder {
             }
         }
 
+        public void updateBitrate(int requestedBps) {
+            try {
+                int clamped = clampBitrateForCodec(codec, Math.max(200_000, requestedBps));
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped);
+                codec.setParameters(params);
+            } catch (Throwable ignored) {
+            }
+        }
+
         @Override
         public void close() {
             try {

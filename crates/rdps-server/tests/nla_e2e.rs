@@ -278,6 +278,7 @@ async fn e2e_nla_auth_domain_prefix_frames_and_fastpath_input() {
         nt_hash: compute_nt_hash(password).unwrap(),
         tls_cert: cert_path,
         tls_key: key_path,
+        canvas_mode: CanvasMode::Client,
         fps: 25,
         ..RdpsConfig::default()
     };
@@ -676,6 +677,7 @@ async fn e2e_egfx_avc420_h264_stream_and_seamless_rotation() {
         nt_hash: compute_nt_hash(password).unwrap(),
         tls_cert: cert_path,
         tls_key: key_path,
+        canvas_mode: CanvasMode::Client,
         fps: 30,
         ..RdpsConfig::default()
     };

@@ -58,12 +58,23 @@ pub struct LiveReloadHandle {
     shared: Arc<Mutex<ActiveSessionState>>,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
     screen_off_tx: Arc<watch::Sender<bool>>,
+    bitrate_tx: Arc<watch::Sender<u32>>,
 }
 
 impl LiveReloadHandle {
     pub fn reload_from_config(&self, cfg: &RdpsConfig) -> Result<()> {
         cfg.validate()?;
         let shortcuts = parse_shortcuts_from_config(cfg)?;
+        let cfg_fps = if cfg.fps == 0 {
+            0
+        } else {
+            cfg.fps.clamp(1, 120)
+        };
+        let cfg_bitrate = if cfg.bitrate_kbps == 0 {
+            0
+        } else {
+            cfg.bitrate_kbps.clamp(200, 100_000)
+        };
         {
             let mut st = self.shared.lock().unwrap();
             st.shortcuts = shortcuts;
@@ -73,14 +84,15 @@ impl LiveReloadHandle {
             st.turn_screen_off = cfg.turn_screen_off;
             st.input_backend = cfg.input_backend;
             st.canvas_mode = cfg.canvas_mode;
-            st.fps = cfg.fps.clamp(1, 120);
-            st.bitrate_kbps = cfg.bitrate_kbps.clamp(200, 100_000);
+            st.fps = cfg_fps;
+            st.bitrate_kbps = cfg_bitrate;
             st.max_long_edge = cfg.max_long_edge.clamp(256, 4096);
             st.keyframe_interval_s = cfg.keyframe_interval_s.clamp(1, 60);
             st.allow_software_encoder = cfg.allow_software_encoder;
         }
         let _ = self.cursor_tx.send((cfg.android_cursor, cfg.client_cursor));
         let _ = self.screen_off_tx.send(cfg.turn_screen_off);
+        let _ = self.bitrate_tx.send(cfg_bitrate);
 
         if cfg.is_credentials_configured() {
             let strict_domain = cfg
@@ -124,10 +136,22 @@ pub fn build_rdp_server(
     }
 
     let shortcuts = parse_shortcuts_from_config(cfg)?;
+    let cfg_fps = if cfg.fps == 0 {
+        0
+    } else {
+        cfg.fps.clamp(1, 120)
+    };
+    let cfg_bitrate = if cfg.bitrate_kbps == 0 {
+        0
+    } else {
+        cfg.bitrate_kbps.clamp(200, 100_000)
+    };
     let (cursor_tx, _) = watch::channel((cfg.android_cursor, cfg.client_cursor));
     let cursor_tx = Arc::new(cursor_tx);
     let (screen_off_tx, _) = watch::channel(cfg.turn_screen_off);
     let screen_off_tx = Arc::new(screen_off_tx);
+    let (bitrate_tx, _) = watch::channel(cfg_bitrate);
+    let bitrate_tx = Arc::new(bitrate_tx);
     let (layout_tx, _) = watch::channel::<Option<DesktopSize>>(None);
     let (redraw_tx, _) = watch::channel::<u64>(0);
     let shared = Arc::new(Mutex::new(ActiveSessionState {
@@ -138,8 +162,8 @@ pub fn build_rdp_server(
         turn_screen_off: cfg.turn_screen_off,
         input_backend: cfg.input_backend,
         canvas_mode: cfg.canvas_mode,
-        fps: cfg.fps.clamp(1, 120),
-        bitrate_kbps: cfg.bitrate_kbps.clamp(200, 100_000),
+        fps: cfg_fps,
+        bitrate_kbps: cfg_bitrate,
         max_long_edge: cfg.max_long_edge.clamp(256, 4096),
         keyframe_interval_s: cfg.keyframe_interval_s.clamp(1, 60),
         allow_software_encoder: cfg.allow_software_encoder,
@@ -203,6 +227,7 @@ pub fn build_rdp_server(
             egfx_hub: egfx_hub.clone(),
             cursor_tx: cursor_tx.clone(),
             screen_off_tx: screen_off_tx.clone(),
+            bitrate_tx: bitrate_tx.clone(),
             layout_tx: Arc::new(layout_tx),
             redraw_tx: Arc::new(redraw_tx),
             client_max_bounds: DesktopSize {
@@ -248,6 +273,7 @@ pub fn build_rdp_server(
         shared,
         cursor_tx,
         screen_off_tx,
+        bitrate_tx,
     };
 
     Ok((server, reload_handle))
@@ -483,6 +509,7 @@ struct AndroidRdpDisplay {
     egfx_hub: EgfxSignalHub,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
     screen_off_tx: Arc<watch::Sender<bool>>,
+    bitrate_tx: Arc<watch::Sender<u32>>,
     layout_tx: Arc<watch::Sender<Option<DesktopSize>>>,
     redraw_tx: Arc<watch::Sender<u64>>,
     client_max_bounds: DesktopSize,
@@ -602,6 +629,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let _ = cursor_rx.borrow_and_update();
         let mut screen_off_rx = self.screen_off_tx.subscribe();
         let _ = screen_off_rx.borrow_and_update();
+        let mut bitrate_rx = self.bitrate_tx.subscribe();
+        let _ = bitrate_rx.borrow_and_update();
 
         let (
             canvas_mode,
@@ -640,6 +669,10 @@ impl RdpServerDisplay for AndroidRdpDisplay {
         let disp = bridge.initial_display;
         let surface_w = self.desktop_size.width as u32;
         let surface_h = self.desktop_size.height as u32;
+        let effective_fps = resolve_effective_fps(fps, disp.has_hw_avc);
+        let auto_bitrate = bitrate_kbps == 0;
+        let target_max_bitrate_kbps = resolve_target_bitrate_kbps(bitrate_kbps, disp.has_hw_avc);
+        let effective_bitrate_kbps = target_max_bitrate_kbps;
         // SurfaceFlinger composites Display 0 centered inside `(surface_w, surface_h)` on GPU;
         // `input_vp` tracks that exact 1px projection rectangle for 1:1 pointer mapping!
         let input_vp = compute_surfaceflinger_projection(
@@ -685,8 +718,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
                 .start_avc(
                     surface_w,
                     surface_h,
-                    fps,
-                    bitrate_kbps,
+                    effective_fps,
+                    effective_bitrate_kbps,
                     keyframe_interval_s,
                     allow_sw,
                 )
@@ -700,7 +733,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             let mut declined_rx = self.egfx_hub.subscribe_declined();
             let _ = declined_rx.borrow_and_update();
 
-            StreamingMode::EgfxAvc420(EgfxSession {
+            let now = Instant::now();
+            StreamingMode::EgfxAvc420(Box::new(EgfxSession {
                 gfx_handle,
                 ready_rx,
                 declined_rx,
@@ -709,10 +743,16 @@ impl RdpServerDisplay for AndroidRdpDisplay {
                 expected_seq: None,
                 last_seen_seq: None,
                 cached_idr: None,
-            })
+                auto_bitrate,
+                has_hw_avc: disp.has_hw_avc,
+                active_bitrate_kbps: effective_bitrate_kbps,
+                max_auto_bitrate_kbps: target_max_bitrate_kbps,
+                last_abr_change: now,
+                smooth_since: now,
+            }))
         } else {
             bridge
-                .start_rgba(surface_w, surface_h, fps.min(30))
+                .start_rgba(surface_w, surface_h, effective_fps.min(30))
                 .await
                 .map_err(|err| {
                     ServerError::reason("failed to start fallback RGBA capture", format!("{err:#}"))
@@ -762,8 +802,8 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             desktop_size: self.desktop_size,
             surface_w,
             surface_h,
-            fps,
-            bitrate_kbps,
+            fps: effective_fps,
+            bitrate_kbps: effective_bitrate_kbps,
             max_long_edge,
             keyframe_interval_s,
             allow_sw,
@@ -772,6 +812,7 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             redraw_rx,
             cursor_rx,
             screen_off_rx,
+            bitrate_rx,
             active_android_cursor: android_cursor,
             active_client_cursor: client_cursor,
             active_screen_off: turn_screen_off,
@@ -790,10 +831,16 @@ struct EgfxSession {
     expected_seq: Option<u64>,
     last_seen_seq: Option<u64>,
     cached_idr: Option<AvcFramePacket>,
+    auto_bitrate: bool,
+    has_hw_avc: bool,
+    active_bitrate_kbps: u32,
+    max_auto_bitrate_kbps: u32,
+    last_abr_change: Instant,
+    smooth_since: Instant,
 }
 
 enum StreamingMode {
-    EgfxAvc420(EgfxSession),
+    EgfxAvc420(Box<EgfxSession>),
     LegacyRgba,
 }
 
@@ -816,6 +863,7 @@ struct AndroidDisplayUpdates {
     redraw_rx: watch::Receiver<u64>,
     cursor_rx: watch::Receiver<(bool, bool)>,
     screen_off_rx: watch::Receiver<bool>,
+    bitrate_rx: watch::Receiver<u32>,
     active_android_cursor: bool,
     active_client_cursor: bool,
     active_screen_off: bool,
@@ -974,6 +1022,7 @@ fn dispatch_avc_packet_to_egfx(
         (gfx.frames_in_flight(), gfx.max_frames_in_flight())
     };
     egfx.gop_gate.sync_in_flight(in_flight, max_in_flight);
+    maybe_adapt_auto_bitrate(egfx, bridge, in_flight, false);
 
     match egfx
         .gop_gate
@@ -984,6 +1033,7 @@ fn dispatch_avc_packet_to_egfx(
             match submit_egfx_avc420_au(&egfx.gfx_handle, hub, topo, &pkt.data, ts_ms) {
                 Ok(_frame_id) => {}
                 Err(FrameSubmissionError::Backpressured { .. }) => {
+                    maybe_adapt_auto_bitrate(egfx, bridge, in_flight, true);
                     egfx.gop_gate.on_sequence_gap();
                     bridge.request_keyframe();
                 }
@@ -999,9 +1049,78 @@ fn dispatch_avc_packet_to_egfx(
             }
         }
         FrameDecision::DropAndRequestKeyframe => {
+            maybe_adapt_auto_bitrate(egfx, bridge, in_flight, true);
             bridge.request_keyframe();
         }
         FrameDecision::DropWaitingForIdr => {}
+    }
+}
+
+fn resolve_effective_fps(cfg_fps: u32, has_hw_avc: bool) -> u32 {
+    if cfg_fps == 0 {
+        if has_hw_avc { 60 } else { 30 }
+    } else {
+        cfg_fps.clamp(1, 120)
+    }
+}
+
+fn resolve_target_bitrate_kbps(cfg_bitrate_kbps: u32, has_hw_avc: bool) -> u32 {
+    if cfg_bitrate_kbps == 0 {
+        if has_hw_avc { 16_000 } else { 12_000 }
+    } else {
+        cfg_bitrate_kbps.clamp(200, 100_000)
+    }
+}
+
+/// Real-time Adaptive Bitrate (ABR) when `bitrate_kbps = 0` (`Auto`):
+/// steps down promptly under RDPGFX frame-ack congestion (`in_flight >= 6` or backpressure),
+/// and steps smoothly back up after 4s of low-latency delivery (`in_flight <= 2`), applying
+/// `MediaCodec.PARAMETER_KEY_VIDEO_BITRATE` dynamically without restarting the encoder.
+fn maybe_adapt_auto_bitrate(
+    egfx: &mut EgfxSession,
+    bridge: &SessionBridge,
+    in_flight: u32,
+    congested: bool,
+) {
+    if !egfx.auto_bitrate {
+        return;
+    }
+    const LADDER: &[u32] = &[4_000, 8_000, 12_000, 16_000];
+    let now = Instant::now();
+    if congested || in_flight >= 6 {
+        egfx.smooth_since = now;
+        if now.duration_since(egfx.last_abr_change) >= Duration::from_millis(1500)
+            && let Some(&lower) = LADDER.iter().rev().find(|&&b| b < egfx.active_bitrate_kbps)
+        {
+            egfx.active_bitrate_kbps = lower;
+            egfx.last_abr_change = now;
+            tracing::info!(
+                bitrate_kbps = lower,
+                in_flight,
+                "auto-ABR stepping video bitrate down under congestion"
+            );
+            bridge.set_bitrate(lower);
+        }
+    } else if in_flight <= 2 {
+        if egfx.active_bitrate_kbps < egfx.max_auto_bitrate_kbps
+            && now.duration_since(egfx.smooth_since) >= Duration::from_secs(4)
+            && now.duration_since(egfx.last_abr_change) >= Duration::from_secs(4)
+            && let Some(&higher) = LADDER
+                .iter()
+                .find(|&&b| b > egfx.active_bitrate_kbps && b <= egfx.max_auto_bitrate_kbps)
+        {
+            egfx.active_bitrate_kbps = higher;
+            egfx.last_abr_change = now;
+            egfx.smooth_since = now;
+            tracing::info!(
+                bitrate_kbps = higher,
+                in_flight,
+                "auto-ABR stepping video bitrate up on smooth delivery"
+            );
+            bridge.set_bitrate(higher);
+        }
+    } else {
+        egfx.smooth_since = now;
     }
 }
 
@@ -1028,6 +1147,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 RedrawRequested,
                 CursorConfigChanged((bool, bool)),
                 ScreenOffChanged(bool),
+                BitrateConfigChanged(u32),
                 Bridge(Option<SessionEvent>),
             }
 
@@ -1057,6 +1177,10 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.screen_off_rx.changed() => {
                             let off = *self.screen_off_rx.borrow_and_update();
                             SelectOutcome::ScreenOffChanged(off)
+                        }
+                        Ok(()) = self.bitrate_rx.changed() => {
+                            let br = *self.bitrate_rx.borrow_and_update();
+                            SelectOutcome::BitrateConfigChanged(br)
                         }
                         Ok(()) = self.layout_rx.changed() => {
                             let sz = *self.layout_rx.borrow_and_update();
@@ -1088,6 +1212,10 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         Ok(()) = self.screen_off_rx.changed() => {
                             let off = *self.screen_off_rx.borrow_and_update();
                             SelectOutcome::ScreenOffChanged(off)
+                        }
+                        Ok(()) = self.bitrate_rx.changed() => {
+                            let br = *self.bitrate_rx.borrow_and_update();
+                            SelectOutcome::BitrateConfigChanged(br)
                         }
                         Ok(()) = self.layout_rx.changed() => {
                             let sz = *self.layout_rx.borrow_and_update();
@@ -1149,6 +1277,24 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                     if off != self.active_screen_off {
                         self.active_screen_off = off;
                         self.bridge.set_screen_off(off);
+                    }
+                }
+                SelectOutcome::BitrateConfigChanged(cfg_br) => {
+                    if let StreamingMode::EgfxAvc420(egfx) = &mut self.mode {
+                        let auto = cfg_br == 0;
+                        let target = resolve_target_bitrate_kbps(cfg_br, egfx.has_hw_avc);
+                        egfx.auto_bitrate = auto;
+                        egfx.max_auto_bitrate_kbps = target;
+                        egfx.active_bitrate_kbps = target;
+                        egfx.last_abr_change = Instant::now();
+                        egfx.smooth_since = Instant::now();
+                        self.bitrate_kbps = target;
+                        tracing::info!(
+                            auto_bitrate = auto,
+                            bitrate_kbps = target,
+                            "applied live video bitrate update without dropping session"
+                        );
+                        self.bridge.set_bitrate(target);
                     }
                 }
                 SelectOutcome::EgfxDeclined => {

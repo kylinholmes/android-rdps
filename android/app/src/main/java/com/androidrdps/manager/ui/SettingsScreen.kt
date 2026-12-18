@@ -14,21 +14,32 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.androidrdps.manager.RdpsStatusSnapshot
+
+private enum class SettingsEnumPicker {
+    PORT,
+    INPUT_BACKEND,
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -38,7 +49,8 @@ fun SettingsScreen(
     bottomPadding: Dp,
     onOpenPasswordDialog: () -> Unit,
     onExport: () -> Unit,
-    onToggleAutostart: (Boolean) -> Unit,
+    onUpdateConfig: (RdpsStatusSnapshot.() -> RdpsStatusSnapshot) -> Unit,
+    onEditCustomPort: (currentPort: String, onConfirm: (String) -> Unit) -> Unit,
     onStart: () -> Unit,
     onReload: () -> Unit,
     onStop: () -> Unit,
@@ -46,6 +58,7 @@ fun SettingsScreen(
     onCopyText: (label: String, text: String) -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    var activePicker by remember { mutableStateOf<SettingsEnumPicker?>(null) }
 
     Column(
         modifier = Modifier
@@ -106,6 +119,37 @@ fun SettingsScreen(
                 )
             )
 
+            SectionHeading("网络与输入")
+            SegmentedColumn(
+                items = listOf(
+                    {
+                        SegmentedActionRow(
+                            icon = Icons.Rounded.Router,
+                            title = "RDP 监听端口",
+                            subtitle = if (status.port == 3389) "标准 RDP 端口" else "自定义监听端口",
+                            badge = status.port.toString(),
+                            badgeMonospace = true,
+                            enabled = !busy,
+                            onClick = { activePicker = SettingsEnumPicker.PORT },
+                        )
+                    },
+                    {
+                        SegmentedActionRow(
+                            icon = Icons.Rounded.TouchApp,
+                            title = "输入注入后端",
+                            subtitle = when (status.inputBackend) {
+                                "input_manager" -> "强制使用系统 InputManager"
+                                "uinput" -> "使用内核 /dev/uinput（需 Root）"
+                                else -> "自动选择最佳输入后端"
+                            },
+                            badge = RdpsEnumChoices.formatInputBackend(status.inputBackend),
+                            enabled = !busy,
+                            onClick = { activePicker = SettingsEnumPicker.INPUT_BACKEND },
+                        )
+                    },
+                )
+            )
+
             SectionHeading("后台服务与自启动")
             SegmentedColumn(
                 items = listOf(
@@ -116,7 +160,9 @@ fun SettingsScreen(
                             subtitle = "Root 模块 service.sh 在系统启动完成后自动拉起 rdpsd",
                             checked = status.autostart,
                             enabled = !busy,
-                            onCheckedChange = onToggleAutostart,
+                            onCheckedChange = { checked ->
+                                onUpdateConfig { copy(autostart = checked) }
+                            },
                         )
                     },
                     {
@@ -179,5 +225,33 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(bottomPadding + 12.dp))
         }
+    }
+
+    when (activePicker) {
+        SettingsEnumPicker.PORT -> EnumPickerSheet(
+            title = "RDP 监听端口",
+            selectedValue = status.port,
+            choices = RdpsEnumChoices.portOptions,
+            onDismiss = { activePicker = null },
+            onSelect = { port -> onUpdateConfig { copy(port = port) } },
+            extraActionLabel = "自定义端口号…",
+            onExtraAction = {
+                onEditCustomPort(status.port.toString()) { raw ->
+                    raw.toIntOrNull()?.let { p ->
+                        onUpdateConfig { copy(port = p.coerceIn(1, 65535)) }
+                    }
+                }
+            },
+        )
+
+        SettingsEnumPicker.INPUT_BACKEND -> EnumPickerSheet(
+            title = "输入注入后端",
+            selectedValue = status.inputBackend,
+            choices = RdpsEnumChoices.inputBackends,
+            onDismiss = { activePicker = null },
+            onSelect = { backend -> onUpdateConfig { copy(inputBackend = backend) } },
+        )
+
+        null -> {}
     }
 }

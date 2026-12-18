@@ -23,10 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -51,7 +49,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import com.androidrdps.manager.ui.DisplayControlScreen
 import com.androidrdps.manager.ui.FloatingPillBottomBar
 import com.androidrdps.manager.ui.HomeScreen
 import com.androidrdps.manager.ui.NavTab
@@ -97,7 +94,6 @@ private fun RdpsAppShell() {
     val tabs = remember {
         listOf(
             NavTab("概览", Icons.Outlined.Home, Icons.Rounded.Home),
-            NavTab("画面", Icons.Outlined.Tune, Icons.Rounded.Tune),
             NavTab("设置", Icons.Outlined.Settings, Icons.Rounded.Settings),
         )
     }
@@ -187,16 +183,6 @@ private fun RdpsAppShell() {
                         onOpenPasswordDialog = { showPasswordDialog = true },
                     )
 
-                    1 -> DisplayControlScreen(
-                        status = status,
-                        busy = busy,
-                        bottomPadding = bottomClearance,
-                        onUpdateConfig = ::applyConfigUpdate,
-                        onEditCustomPort = { current, onConfirm ->
-                            editDialog = EditDialogState("自定义监听端口", current, "范围 1 – 65535，默认 3389", true, onConfirm)
-                        },
-                    )
-
                     else -> SettingsScreen(
                         status = status,
                         busy = busy,
@@ -207,8 +193,9 @@ private fun RdpsAppShell() {
                                 RdpsRootBridge.exportProfiles(status.localIpv4)
                             }
                         },
-                        onToggleAutostart = { checked ->
-                            applyConfigUpdate { copy(autostart = checked) }
+                        onUpdateConfig = ::applyConfigUpdate,
+                        onEditCustomPort = { current, onConfirm ->
+                            editDialog = EditDialogState("自定义监听端口", current, "范围 1 – 65535，默认 3389", true, onConfirm)
                         },
                         onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon() } },
                         onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },

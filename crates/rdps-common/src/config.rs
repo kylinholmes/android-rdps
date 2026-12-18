@@ -30,9 +30,9 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("failed to serialize TOML configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
-    #[error("invalid fps {0}: must be in 1..=120")]
+    #[error("invalid fps {0}: must be 0 (auto) or in 1..=120")]
     InvalidFps(u32),
-    #[error("invalid bitrate_kbps {0}: must be in 200..=100_000")]
+    #[error("invalid bitrate_kbps {0}: must be 0 (auto) or in 200..=100_000")]
     InvalidBitrate(u32),
     #[error("invalid max_long_edge {0}: must be in 256..=4096")]
     InvalidMaxLongEdge(u32),
@@ -73,10 +73,10 @@ pub enum SingleClientPolicy {
 pub enum CanvasMode {
     /// Adopt client-requested desktop canvas size (e.g. 2560x1440 fullscreen) and center
     /// the 1:1 aspect-ratio Android screen inside black pillarbox/letterbox margins.
-    #[default]
     Client,
     /// Size the RDP desktop window itself to match the Android screen's 16px-aligned
     /// aspect ratio (zero black bars; dynamically resizes desktop on rotation).
+    #[default]
     Device,
 }
 
@@ -126,9 +126,9 @@ impl Default for RdpsConfig {
             strict_domain: None,
             tls_cert: PathBuf::from(DEFAULT_CERT_PATH),
             tls_key: PathBuf::from(DEFAULT_KEY_PATH),
-            canvas_mode: CanvasMode::Client,
-            fps: 30,
-            bitrate_kbps: 16_000,
+            canvas_mode: CanvasMode::Device,
+            fps: 0,
+            bitrate_kbps: 0,
             max_long_edge: 1920,
             keyframe_interval_s: 1,
             allow_software_encoder: false,
@@ -167,10 +167,10 @@ impl RdpsConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !(1..=120).contains(&self.fps) {
+        if self.fps != 0 && !(1..=120).contains(&self.fps) {
             return Err(ConfigError::InvalidFps(self.fps));
         }
-        if !(200..=100_000).contains(&self.bitrate_kbps) {
+        if self.bitrate_kbps != 0 && !(200..=100_000).contains(&self.bitrate_kbps) {
             return Err(ConfigError::InvalidBitrate(self.bitrate_kbps));
         }
         if !(256..=4096).contains(&self.max_long_edge) {
