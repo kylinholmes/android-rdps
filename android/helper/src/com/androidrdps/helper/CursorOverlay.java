@@ -215,8 +215,7 @@ public final class CursorOverlay implements AutoCloseable {
 
     private SurfaceControl tryAcquireShellRootParent() {
         try {
-            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            Object wms = DeviceStateHelper.getWindowManagerService();
             if (wms == null) {
                 return null;
             }

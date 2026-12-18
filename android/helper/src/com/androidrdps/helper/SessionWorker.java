@@ -66,6 +66,7 @@ public final class SessionWorker {
     private volatile boolean lastKeyguardLocked = false;
     private volatile long rapidScreenOffUntilMs = 0L;
     private volatile long lastScreenOffAssertMs = 0L;
+    private volatile long lastMidSessionWakeCheckMs = 0L;
     private final AtomicInteger screenOffBurstGen = new AtomicInteger(0);
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
@@ -554,6 +555,29 @@ public final class SessionWorker {
                 || hw.contains("goldfish");
     }
 
+    private void wakeIfSleptMidSession() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastMidSessionWakeCheckMs < 600L) {
+            return;
+        }
+        lastMidSessionWakeCheckMs = now;
+        if (!DeviceStateHelper.isInteractive()) {
+            DeviceStateHelper.wakeUpIfAsleep(inputBridge);
+            lastKeyguardLocked = DeviceStateHelper.isKeyguardLocked();
+            if (desiredScreenOff) {
+                if (DeviceStateHelper.setPhysicalDisplayPowerOff(true)) {
+                    screenTurnedOff = true;
+                    lastScreenOffAssertMs = SystemClock.uptimeMillis();
+                }
+                enforceScreenOffBurstAsync();
+            }
+            AvcEncoder.StreamingSession s = activeAvcSession;
+            if (s != null) {
+                s.requestSyncFrame();
+            }
+        }
+    }
+
     private void handleInput(String json) {
         if (inputBridge == null) {
             return;
@@ -566,6 +590,9 @@ public final class SessionWorker {
                 int keycode = extractJsonInt(json, "keycode", 0);
                 boolean down = extractJsonBool(json, "down");
                 int meta = extractJsonInt(json, "meta", 0);
+                if (down) {
+                    wakeIfSleptMidSession();
+                }
                 if (keycode > 0) {
                     long now = SystemClock.uptimeMillis();
                     long downTime = now;
@@ -632,6 +659,7 @@ public final class SessionWorker {
         long now = SystemClock.uptimeMillis();
 
         if ("down".equals(op)) {
+            wakeIfSleptMidSession();
             if (actionBtn == BUTTON_PRIMARY) {
                 if (hovering) {
                     injectMouseMotion(now, now, MotionEvent.ACTION_HOVER_EXIT, x, y, 0, 0, 0, 0);
@@ -845,8 +873,7 @@ public final class SessionWorker {
                 // Toggle cleanly between Portrait (ROTATION_0 = 0) and Landscape (ROTATION_90 = 1)
                 int nextRot = (snap.rotation == 0 || snap.rotation == 2) ? 1 : 0;
 
-                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-                Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+                Object wms = DeviceStateHelper.getWindowManagerService();
 
                 if (!rotationOverridden) {
                     initialRotation = snap.rotation;
@@ -888,8 +915,7 @@ public final class SessionWorker {
             }
             rotationOverridden = false;
             try {
-                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-                Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+                Object wms = DeviceStateHelper.getWindowManagerService();
                 // Restore `user_rotation` back to `initialRotation` FIRST and let DisplayRotation
                 // commit Settings.System.USER_ROTATION before thawing, so subsequent apps do not
                 // inherit stale ROTATION_90!

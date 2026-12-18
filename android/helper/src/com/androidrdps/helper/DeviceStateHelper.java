@@ -38,10 +38,34 @@ public final class DeviceStateHelper {
         return true;
     }
 
-    public static boolean isKeyguardLocked() {
+    public static Object getWindowManagerService() {
+        // Priority 1 (Android 11-17+): direct ServiceManager lookup avoids WindowManagerGlobal's
+        // static initializer, preventing Android 17's `IllegalStateException: ApplicationSharedMemory
+        // not initialized` inside standalone `app_process`.
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) sm.getDeclaredMethod("getService", String.class)
+                    .invoke(null, "window");
+            if (binder != null) {
+                Class<?> stub = Class.forName("android.view.IWindowManager$Stub");
+                Object wms = stub.getDeclaredMethod("asInterface", IBinder.class).invoke(null, binder);
+                if (wms != null) {
+                    return wms;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            return wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static boolean isKeyguardLocked() {
+        try {
+            Object wms = getWindowManagerService();
             if (wms != null) {
                 Method m = wms.getClass().getMethod("isKeyguardLocked");
                 return Boolean.TRUE.equals(m.invoke(wms));
@@ -254,8 +278,7 @@ public final class DeviceStateHelper {
         int accelRot = readSystemSettingInt("accelerometer_rotation", -1);
         int userRot = readSystemSettingInt("user_rotation", -1);
         try {
-            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
-            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            Object wms = getWindowManagerService();
             if (wms == null) {
                 return new RotationStatus(
                         false, fallbackCurrentRot, accelRot, userRot, "WindowManagerService is null");

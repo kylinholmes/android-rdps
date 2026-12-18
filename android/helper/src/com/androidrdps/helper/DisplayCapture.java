@@ -122,7 +122,15 @@ public final class DisplayCapture {
 
     public static CaptureHandle openDisplayManager(
             String name, int width, int height, Surface surface) throws Exception {
-        // Primary hidden static API on Android 12-16+:
+        // Priority A1 (Android 14-17+): Attempt VirtualDisplayConfig with VIRTUAL_DISPLAY_FLAG_SECURE
+        // + AUTO_MIRROR so privileged/Root sessions can mirror FLAG_SECURE lockscreen/password layers.
+        // Non-root `shell` (UID 2000) typically gets SecurityException and falls through in <1ms to A2.
+        CaptureHandle secureHandle = tryOpenSecureDisplayManager(name, width, height, surface);
+        if (secureHandle != null) {
+            return secureHandle;
+        }
+
+        // Priority A2 (Android 12-17+): Standard hidden static API:
         // DisplayManager.createVirtualDisplay(String name, int width, int height, int displayIdToMirror, Surface surface)
         Method m = DisplayManager.class.getDeclaredMethod(
                 "createVirtualDisplay",
@@ -137,10 +145,64 @@ public final class DisplayCapture {
         if (vd == null) {
             throw new IllegalStateException("DisplayManager.createVirtualDisplay returned null");
         }
+        return wrapVirtualDisplay(vd, "DisplayManager");
+    }
+
+    private static CaptureHandle tryOpenSecureDisplayManager(
+            String name, int width, int height, Surface surface) {
+        if (Build.VERSION.SDK_INT < 34) {
+            return null;
+        }
+        try {
+            Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+            Object builder = builderCls
+                    .getConstructor(String.class, int.class, int.class, int.class)
+                    .newInstance(name, width, height, 1);
+            builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+            int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE;
+            builderCls.getMethod("setFlags", int.class).invoke(builder, flags);
+            Method setMirror = builderCls.getDeclaredMethod("setDisplayIdToMirror", int.class);
+            setMirror.setAccessible(true);
+            setMirror.invoke(builder, Display.DEFAULT_DISPLAY);
+            Object config = builderCls.getMethod("build").invoke(builder);
+
+            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgCls.getDeclaredMethod("getInstance").invoke(null);
+            for (Method m : dmgCls.getDeclaredMethods()) {
+                if (!"createVirtualDisplay".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] params = m.getParameterTypes();
+                int cfgIdx = -1;
+                for (int i = 0; i < params.length; i++) {
+                    if (params[i].getName().equals("android.hardware.display.VirtualDisplayConfig")) {
+                        cfgIdx = i;
+                        break;
+                    }
+                }
+                if (cfgIdx < 0) {
+                    continue;
+                }
+                m.setAccessible(true);
+                Object[] args = new Object[params.length];
+                args[cfgIdx] = config;
+                Object res = m.invoke(dmg, args);
+                if (res instanceof VirtualDisplay) {
+                    return wrapVirtualDisplay((VirtualDisplay) res, "DisplayManager(secure)");
+                }
+            }
+        } catch (Throwable ignored) {
+            // Expected on non-root UID 2000 (lacks CAPTURE_SECURE_VIDEO_OUTPUT); falls back cleanly.
+        }
+        return null;
+    }
+
+    private static CaptureHandle wrapVirtualDisplay(final VirtualDisplay vd, final String backend) {
         return new CaptureHandle() {
             @Override
             public String backendName() {
-                return "DisplayManager";
+                return backend;
             }
 
             @Override
