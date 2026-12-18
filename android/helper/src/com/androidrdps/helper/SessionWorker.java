@@ -14,6 +14,8 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import org.json.JSONObject;
+
 import java.io.EOFException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -22,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class SessionWorker {
     private static final int IPC_MAGIC = 0x52445053; // "RDPS"
@@ -46,6 +49,7 @@ public final class SessionWorker {
     private OutputStream out;
     private InputBridge inputBridge;
     private CursorOverlay cursorOverlay;
+    private ClipboardHelper clipboardHelper;
     private volatile DisplayCapture.DisplaySnapshot currentDisplay;
     private Thread captureThread;
     private volatile AvcEncoder.StreamingSession activeAvcSession;
@@ -57,7 +61,12 @@ public final class SessionWorker {
     private long secondaryDownTime = 0L;
     private boolean hovering = false;
     private final long[] keyDownTimes = new long[320];
+    private volatile boolean desiredScreenOff = false;
     private volatile boolean screenTurnedOff = false;
+    private volatile boolean lastKeyguardLocked = false;
+    private volatile long rapidScreenOffUntilMs = 0L;
+    private volatile long lastScreenOffAssertMs = 0L;
+    private final AtomicInteger screenOffBurstGen = new AtomicInteger(0);
     private boolean rotationOverridden = false;
     private boolean initialRotationFrozen = false;
     private int initialRotation = 0;
@@ -79,6 +88,10 @@ public final class SessionWorker {
         currentDisplay = DisplayCapture.queryDefaultDisplay();
         this.out = outStream;
         cursorOverlay = new CursorOverlay(currentDisplay.densityDpi, true);
+        clipboardHelper = ClipboardHelper.tryCreate();
+        if (clipboardHelper != null) {
+            clipboardHelper.startMonitoring(this::sendClipboardChangedEvent);
+        }
 
         // Register a JVM shutdown hook so SIGTERM (including Linux PR_SET_PDEATHSIG=SIGTERM if
         // rdpsd dies unexpectedly) immediately removes the SurfaceFlinger cursor layer and
@@ -146,10 +159,15 @@ public final class SessionWorker {
             }
         } finally {
             running.set(false);
+            desiredScreenOff = false;
+            screenOffBurstGen.incrementAndGet();
             // Remove SurfaceFlinger cursor overlay VERY FIRST (<1ms) so no orphan layer can ever
             // remain attached to `Accessibility Overlays` even on rapid disconnect or shutdown.
             if (cursorOverlay != null) {
                 cursorOverlay.close();
+            }
+            if (clipboardHelper != null) {
+                clipboardHelper.close();
             }
             cancelActiveTouchIfNeeded();
             // Restore physical display power & rotation before stopping MediaCodec
@@ -223,11 +241,133 @@ public final class SessionWorker {
             }
         } else if ("set_screen_off".equals(cmd)) {
             boolean off = extractJsonBool(json, "off");
-            if (off != screenTurnedOff && DeviceStateHelper.setPhysicalDisplayPowerOff(off)) {
-                screenTurnedOff = off;
+            applyScreenOffState(off);
+        } else if ("set_clipboard".equals(cmd)) {
+            if (clipboardHelper != null) {
+                String text = extractJsonStringFull(json, "text");
+                if (text != null) {
+                    clipboardHelper.writePrimaryText(text);
+                }
             }
         } else if ("stop".equals(cmd)) {
             stopCapture();
+        }
+    }
+
+    private void sendClipboardChangedEvent(String text) {
+        if (!running.get() || text == null || text.isEmpty()) {
+            return;
+        }
+        try {
+            String json = new JsonWriter()
+                    .beginObject()
+                    .key("event").value("clipboard_changed")
+                    .key("text").value(text)
+                    .endObject()
+                    .toString();
+            writeFrame(MSG_EVENT_JSON, 0L, 0, json.getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyScreenOffState(boolean off) {
+        desiredScreenOff = off;
+        if (off) {
+            if (DeviceStateHelper.isInteractive()) {
+                if (DeviceStateHelper.setPhysicalDisplayPowerOff(true)) {
+                    screenTurnedOff = true;
+                    lastScreenOffAssertMs = SystemClock.uptimeMillis();
+                }
+                enforceScreenOffBurstAsync();
+            }
+        } else {
+            screenOffBurstGen.incrementAndGet();
+            rapidScreenOffUntilMs = 0L;
+            if (screenTurnedOff) {
+                DeviceStateHelper.setPhysicalDisplayPowerOff(false);
+                screenTurnedOff = false;
+            }
+        }
+    }
+
+    /**
+     * Ensures the Android device is logically awake (so SurfaceFlinger composites Display 0
+     * including the Lockscreen) when an RDP stream begins. When {@code desiredScreenOff} is enabled,
+     * immediately re-clamps the physical panel to {@code POWER_MODE_OFF} across the wake transition
+     * and keeps it dark through Keyguard unlock.
+     */
+    private void ensureDeviceAwakeForStream() {
+        lastKeyguardLocked = DeviceStateHelper.isKeyguardLocked();
+        boolean woke = DeviceStateHelper.wakeUpIfAsleep(inputBridge);
+        if (desiredScreenOff) {
+            if (DeviceStateHelper.setPhysicalDisplayPowerOff(true)) {
+                screenTurnedOff = true;
+                lastScreenOffAssertMs = SystemClock.uptimeMillis();
+            }
+            enforceScreenOffBurstAsync();
+        } else if (woke) {
+            lastKeyguardLocked = DeviceStateHelper.isKeyguardLocked();
+        }
+    }
+
+    /**
+     * Rapidly re-asserts {@code POWER_MODE_OFF} across asynchronous {@code DisplayPowerController}
+     * / Keyguard-dismiss transitions (wake or unlock) so the physical screen stays black after
+     * unlocking the device remotely.
+     */
+    private void enforceScreenOffBurstAsync() {
+        if (!desiredScreenOff || !running.get()) {
+            return;
+        }
+        final int gen = screenOffBurstGen.incrementAndGet();
+        rapidScreenOffUntilMs = SystemClock.uptimeMillis() + 3500L;
+        Thread t = new Thread(() -> {
+            final long[] delaysMs = new long[]{0L, 45L, 120L, 260L, 500L, 900L, 1500L};
+            long prev = 0L;
+            for (long target : delaysMs) {
+                long sleep = target - prev;
+                prev = target;
+                if (sleep > 0L) {
+                    try {
+                        Thread.sleep(sleep);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                }
+                if (!running.get() || !desiredScreenOff || screenOffBurstGen.get() != gen) {
+                    return;
+                }
+                if (DeviceStateHelper.setPhysicalDisplayPowerOff(true)) {
+                    screenTurnedOff = true;
+                    lastScreenOffAssertMs = SystemClock.uptimeMillis();
+                }
+            }
+        }, "rdps-screenoff-guard");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void pollDisplayAndPowerState() {
+        pollExternalDisplayRotationChange();
+        boolean lockedNow = DeviceStateHelper.isKeyguardLocked();
+        if (lastKeyguardLocked && !lockedNow) {
+            // Device just transitioned from locked -> unlocked; immediately clamp physical panel
+            // back to POWER_MODE_OFF when turn_screen_off is active so it remains dark post-unlock.
+            if (desiredScreenOff) {
+                enforceScreenOffBurstAsync();
+            }
+        }
+        lastKeyguardLocked = lockedNow;
+
+        if (desiredScreenOff) {
+            long nowMs = SystemClock.uptimeMillis();
+            long interval = nowMs < rapidScreenOffUntilMs ? 250L : 1000L;
+            if (nowMs - lastScreenOffAssertMs >= interval) {
+                if (DeviceStateHelper.setPhysicalDisplayPowerOff(true)) {
+                    screenTurnedOff = true;
+                }
+                lastScreenOffAssertMs = nowMs;
+            }
         }
     }
 
@@ -243,6 +383,7 @@ public final class SessionWorker {
             final int keyframeIntervalS,
             final boolean allowSoftware) {
         stopCapture();
+        ensureDeviceAwakeForStream();
         captureRunning.set(true);
         final DisplayCapture.DisplaySnapshot snap = currentDisplay;
         captureThread = new Thread(() -> {
@@ -269,7 +410,7 @@ public final class SessionWorker {
 
                 byte[] cachedCsd = null;
                 MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-                long nextDisplayPollMs = SystemClock.uptimeMillis() + 500L;
+                long nextDisplayPollMs = SystemClock.uptimeMillis() + 250L;
 
                 while (running.get() && captureRunning.get()) {
                     int idx = session.codec.dequeueOutputBuffer(bi, 50_000L);
@@ -305,8 +446,8 @@ public final class SessionWorker {
 
                     long nowMs = SystemClock.uptimeMillis();
                     if (nowMs >= nextDisplayPollMs) {
-                        nextDisplayPollMs = nowMs + 500L;
-                        pollExternalDisplayRotationChange();
+                        nextDisplayPollMs = nowMs + 250L;
+                        pollDisplayAndPowerState();
                     }
                 }
             } catch (Throwable t) {
@@ -324,6 +465,7 @@ public final class SessionWorker {
 
     private void startRgbaCapture(final int width, final int height, final int fps) {
         stopCapture();
+        ensureDeviceAwakeForStream();
         captureRunning.set(true);
         final DisplayCapture.DisplaySnapshot snap = currentDisplay;
         captureThread = new Thread(() -> {
@@ -334,9 +476,14 @@ public final class SessionWorker {
                 handle = DisplayCapture.openBestCapture("rdpsd-fallback-rgba", snap, width, height, reader.getSurface());
                 long intervalMs = Math.max(33L, 1000L / fps);
                 byte[] tight = new byte[width * height * 4];
+                long nextDisplayPollMs = SystemClock.uptimeMillis() + 250L;
 
                 while (running.get() && captureRunning.get()) {
                     long t0 = SystemClock.uptimeMillis();
+                    if (t0 >= nextDisplayPollMs) {
+                        nextDisplayPollMs = t0 + 250L;
+                        pollDisplayAndPowerState();
+                    }
                     Image img = reader.acquireLatestImage();
                     if (img != null) {
                         try {
@@ -442,6 +589,12 @@ public final class SessionWorker {
                             KeyEvent.FLAG_FROM_SYSTEM,
                             InputDevice.SOURCE_KEYBOARD);
                     inputBridge.inject(ev);
+                    if (!down
+                            && desiredScreenOff
+                            && lastKeyguardLocked
+                            && (keycode == KeyEvent.KEYCODE_ENTER || keycode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                        enforceScreenOffBurstAsync();
+                    }
                 }
             } else if ("unicode".equals(type)) {
                 int cp = extractJsonInt(json, "code_unit", 0);
@@ -535,6 +688,9 @@ public final class SessionWorker {
                     injectTouchMotion(touchDownTime, now, MotionEvent.ACTION_UP, x, y, 0.0f);
                     touchDragging = false;
                     touchDownTime = 0L;
+                    if (desiredScreenOff && lastKeyguardLocked) {
+                        enforceScreenOffBurstAsync();
+                    }
                 }
             } else if (actionBtn != 0 && (activeSecondaryButtons & actionBtn) != 0) {
                 activeSecondaryButtons &= ~actionBtn;
@@ -890,6 +1046,18 @@ public final class SessionWorker {
                 throw new EOFException("unexpected EOF on helper IPC stream");
             }
             readTotal += n;
+        }
+    }
+
+    private static String extractJsonStringFull(String json, String key) {
+        try {
+            JSONObject obj = new JSONObject(json);
+            if (!obj.has(key) || obj.isNull(key)) {
+                return null;
+            }
+            return obj.getString(key);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

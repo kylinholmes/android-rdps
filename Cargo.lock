@@ -2678,6 +2678,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "ipnet",
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-displaycontrol",

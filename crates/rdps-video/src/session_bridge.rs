@@ -89,6 +89,7 @@ pub struct RgbaFramePacket {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     DisplayChanged(DisplayInfoSnapshot),
+    ClipboardChanged(String),
     AvcFrame(AvcFramePacket),
     RgbaFrame(RgbaFramePacket),
 }
@@ -132,6 +133,9 @@ pub enum ControlCommand {
     },
     SetBitrate {
         bitrate_kbps: u32,
+    },
+    SetClipboard {
+        text: String,
     },
     Stop,
 }
@@ -183,6 +187,7 @@ pub struct SessionBridge {
     control_tx: mpsc::Sender<ControlCommand>,
     input_tx: InputCommandSender,
     display_rx: mpsc::Receiver<DisplayInfoSnapshot>,
+    clipboard_rx: mpsc::Receiver<String>,
     avc_rx: mpsc::Receiver<AvcFramePacket>,
     frame_rx: watch::Receiver<Option<RgbaFramePacket>>,
     _shutdown_tx: oneshot::Sender<()>,
@@ -271,6 +276,12 @@ impl SessionBridge {
             .try_send(ControlCommand::SetBitrate { bitrate_kbps });
     }
 
+    pub fn set_clipboard(&self, text: String) {
+        let _ = self
+            .control_tx
+            .try_send(ControlCommand::SetClipboard { text });
+    }
+
     pub async fn start_rgba(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         self.control_tx
             .send(ControlCommand::StartRgba { width, height, fps })
@@ -284,12 +295,15 @@ impl SessionBridge {
             .try_send(ControlCommand::StartRgba { width, height, fps });
     }
 
-    /// Cancel-safe wait for the next display change, H.264 Annex-B AU, or fallback RGBA frame.
+    /// Cancel-safe wait for the next display change, clipboard change, H.264 Annex-B AU, or fallback RGBA frame.
     pub async fn next_event(&mut self) -> Option<SessionEvent> {
         tokio::select! {
             biased;
             maybe_disp = self.display_rx.recv() => {
                 maybe_disp.map(SessionEvent::DisplayChanged)
+            }
+            maybe_clip = self.clipboard_rx.recv() => {
+                maybe_clip.map(SessionEvent::ClipboardChanged)
             }
             maybe_avc = self.avc_rx.recv() => {
                 maybe_avc.map(SessionEvent::AvcFrame)
@@ -317,6 +331,7 @@ impl SessionBridge {
         let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
         let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
         let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+        let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(16);
         let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
         let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -358,6 +373,11 @@ impl SessionBridge {
                                 mode = MockMode::Rgba(width, height);
                                 interval = tokio::time::interval(Duration::from_millis((1000 / fps.clamp(1, 60)) as u64));
                                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                            Some(ControlCommand::SetClipboard { text }) => {
+                                if let Some(rest) = text.strip_prefix("__MOCK_ANDROID_COPY__:") {
+                                    let _ = clipboard_tx.try_send(rest.to_string());
+                                }
                             }
                             Some(ControlCommand::SetCursor { .. })
                             | Some(ControlCommand::SetScreenOff { .. })
@@ -415,6 +435,7 @@ impl SessionBridge {
             control_tx,
             input_tx: InputCommandSender { tx: input_raw_tx },
             display_rx,
+            clipboard_rx,
             avc_rx,
             frame_rx,
             _shutdown_tx: shutdown_tx,
@@ -586,6 +607,8 @@ struct HelperEventEnvelope {
     width: u32,
     #[serde(default)]
     height: u32,
+    #[serde(default)]
+    text: String,
 }
 
 #[cfg(unix)]
@@ -743,6 +766,7 @@ async fn spawn_android_session_once(
     let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(16);
     let (input_raw_tx, mut input_rx) = mpsc::channel::<InputCommand>(256);
     let (display_tx, display_rx) = mpsc::channel::<DisplayInfoSnapshot>(8);
+    let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(16);
     let (avc_tx, avc_rx) = mpsc::channel::<AvcFramePacket>(32);
     let (frame_tx, frame_rx) = watch::channel::<Option<RgbaFramePacket>>(None);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -767,6 +791,7 @@ async fn spawn_android_session_once(
                         | ControlCommand::SetCursor { .. }
                         | ControlCommand::SetScreenOff { .. }
                         | ControlCommand::SetBitrate { .. }
+                        | ControlCommand::SetClipboard { .. }
                         | ControlCommand::Stop => {}
                     }
                     let Ok(payload) = serde_json::to_vec(&ctrl) else { continue };
@@ -835,6 +860,12 @@ async fn spawn_android_session_once(
                                     has_hw_avc: env.has_hw_avc,
                                 })
                                 .await;
+                        } else if env.event == "clipboard_changed" && !env.text.is_empty() {
+                            if clipboard_tx.try_send(env.text).is_err() {
+                                tracing::debug!(
+                                    "dropping clipboard_changed event (queue full or closed)"
+                                );
+                            }
                         } else if env.event == "encoder_ready" {
                             current_avc_dims = (env.width, env.height);
                             avc_seq = 0;
@@ -937,6 +968,7 @@ async fn spawn_android_session_once(
         control_tx,
         input_tx: InputCommandSender { tx: input_raw_tx },
         display_rx,
+        clipboard_rx,
         avc_rx,
         frame_rx,
         _shutdown_tx: shutdown_tx,

@@ -2,12 +2,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+};
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectorError,
     ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize, ServerName,
 };
-use ironrdp_core::{ReadCursor, decode_cursor, encode_vec};
+use ironrdp_core::{IntoOwned as _, ReadCursor, decode_cursor, encode_vec, impl_as_any};
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{
     BitmapUpdate as EgfxBitmapUpdate, GraphicsPipelineClient,
@@ -1172,4 +1178,363 @@ async fn live_target_egfx_avc420_smoke() {
     );
     assert_eq!(st.broken_gop_frames, 0);
     assert_eq!(st.non_annex_b_packets, 0);
+}
+
+#[derive(Debug)]
+struct TestClientClipBackend {
+    client_text_to_send: String,
+    actions: Arc<Mutex<Vec<ClipboardMessage>>>,
+    received_text: Arc<Mutex<Option<String>>>,
+}
+
+impl_as_any!(TestClientClipBackend);
+
+impl CliprdrBackend for TestClientClipBackend {
+    fn temporary_directory(&self) -> &str {
+        "."
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {}
+
+    fn on_request_format_list(&mut self) {
+        self.actions
+            .lock()
+            .unwrap()
+            .push(ClipboardMessage::SendInitiateCopy(vec![
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ]));
+    }
+
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        _capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+    }
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        if available_formats
+            .iter()
+            .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
+        {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(ClipboardMessage::SendInitiatePaste(
+                    ClipboardFormatId::CF_UNICODETEXT,
+                ));
+        }
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let resp = if request.format == ClipboardFormatId::CF_UNICODETEXT {
+            FormatDataResponse::new_unicode_string(&self.client_text_to_send).into_owned()
+        } else {
+            FormatDataResponse::new_error().into_owned()
+        };
+        self.actions
+            .lock()
+            .unwrap()
+            .push(ClipboardMessage::SendFormatData(resp));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if !response.is_error()
+            && let Ok(text) = response.to_unicode_string()
+        {
+            *self.received_text.lock().unwrap() = Some(text);
+        }
+    }
+
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+#[tokio::test]
+async fn e2e_bidirectional_cliprdr_unicode_sync() {
+    let tmp_dir = std::env::temp_dir().join(format!("rdps-clip-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let tls = ServerTlsIdentity::load_or_generate(&cert_path, &key_path).unwrap();
+
+    let password = "ClipRdrTest#2026";
+    let cfg = RdpsConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        port: 0,
+        username: "android".to_string(),
+        nt_hash: compute_nt_hash(password).unwrap(),
+        tls_cert: cert_path,
+        tls_key: key_path,
+        canvas_mode: CanvasMode::Device,
+        ..RdpsConfig::default()
+    };
+    cfg.validate().unwrap();
+
+    let (mut server, _reload) = build_rdp_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &cfg,
+        tls,
+        SessionSourceConfig::Mock {
+            logical_width: 1080,
+            logical_height: 2400,
+            fps: 10,
+        },
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let client_flow = async {
+        let listen_addr = loop {
+            if let Ok(Some(addr)) = handle.local_addr().await {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let actions = Arc::new(Mutex::new(Vec::<ClipboardMessage>::new()));
+        let received_text = Arc::new(Mutex::new(None::<String>));
+        let backend = TestClientClipBackend {
+            client_text_to_send: "__MOCK_ANDROID_COPY__:你好安卓\r\nClipboard Sync OK".to_string(),
+            actions: actions.clone(),
+            received_text: received_text.clone(),
+        };
+
+        let stream = TcpStream::connect(listen_addr).await.unwrap();
+        let client_addr = stream.local_addr().unwrap();
+        let mut framed = TokioFramed::new(stream);
+        let mut connector = ClientConnector::new(
+            make_client_config("android", password, Some("WIN11-CLIP"), true),
+            client_addr,
+        )
+        .with_static_channel(CliprdrClient::new(Box::new(backend)));
+
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .unwrap();
+        let tcp_stream = framed.into_inner_no_leftover();
+        let (tls_stream, server_cert) =
+            ironrdp_tls::upgrade(tcp_stream, "localhost").await.unwrap();
+        let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+            .unwrap()
+            .to_vec();
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut tls_framed = TokioFramed::new(tls_stream);
+        let outcome = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut tls_framed,
+            &mut NoopNetworkClient,
+            ServerName::new("localhost"),
+            server_pub_key,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut conn_res = match outcome {
+            ConnectionOutcome::Connected(res) => res,
+            ConnectionOutcome::Redirected(_) => panic!("unexpected redirect"),
+        };
+
+        let clip_chan_id = conn_res
+            .static_channels
+            .get_channel_id_by_type::<CliprdrClient>()
+            .expect("CLIPRDR static channel must be negotiated");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if received_text.lock().unwrap().is_some() {
+                break;
+            }
+            // Drain any outgoing CLIPRDR client messages queued by backend callbacks.
+            let queued: Vec<ClipboardMessage> = std::mem::take(&mut *actions.lock().unwrap());
+            for msg in queued {
+                let clip = conn_res
+                    .static_channels
+                    .get_by_type_mut::<CliprdrClient>()
+                    .unwrap()
+                    .channel_processor_downcast_mut::<CliprdrClient>()
+                    .unwrap();
+                let svcs = match msg {
+                    ClipboardMessage::SendInitiateCopy(fmts) => clip.initiate_copy(&fmts).unwrap(),
+                    ClipboardMessage::SendInitiatePaste(fmt) => clip.initiate_paste(fmt).unwrap(),
+                    ClipboardMessage::SendFormatData(data) => {
+                        clip.submit_format_data(data).unwrap()
+                    }
+                    _ => continue,
+                };
+                let msgs: Vec<_> = svcs.into();
+                if !msgs.is_empty() {
+                    let encoded =
+                        client_encode_svc_messages(msgs, clip_chan_id, conn_res.user_channel_id)
+                            .unwrap();
+                    tls_framed.write_all(&encoded).await.unwrap();
+                }
+            }
+
+            if let Ok(Ok((action, bytes))) =
+                tokio::time::timeout(Duration::from_millis(120), tls_framed.read_pdu()).await
+                && matches!(action, Action::X224)
+                && let Ok(ctx) = mcs::decode_send_data_indication(&bytes)
+                && let Some(svc) = conn_res
+                    .static_channels
+                    .get_by_channel_id_mut(ctx.channel_id)
+            {
+                let responses = svc.process(ctx.user_data).unwrap();
+                if !responses.is_empty() {
+                    let encoded = client_encode_svc_messages(
+                        responses,
+                        ctx.channel_id,
+                        conn_res.user_channel_id,
+                    )
+                    .unwrap();
+                    tls_framed.write_all(&encoded).await.unwrap();
+                }
+            }
+        }
+
+        let got = received_text.lock().unwrap().clone();
+        assert_eq!(
+            got.as_deref(),
+            Some("你好安卓\r\nClipboard Sync OK"),
+            "expected full bidirectional UTF-16LE Chinese+multiline CLIPRDR round-trip"
+        );
+
+        let _ = handle.quit("cliprdr test complete");
+        let _ = stop_tx.send(());
+    };
+
+    tokio::select! {
+        res = server.run() => res.unwrap(),
+        _ = async {
+            client_flow.await;
+            let _ = stop_rx.await;
+        } => {}
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires live Android rdpsd endpoint in RDPS_LIVE_ADDR"]
+async fn live_target_cliprdr_smoke() {
+    let addr: SocketAddr = std::env::var("RDPS_LIVE_ADDR")
+        .expect("set RDPS_LIVE_ADDR")
+        .parse()
+        .expect("valid socket addr");
+    let user = std::env::var("RDPS_LIVE_USER").unwrap_or_else(|_| "android".to_string());
+    let pass = std::env::var("RDPS_LIVE_PASS").expect("set RDPS_LIVE_PASS");
+    let push_text = std::env::var("RDPS_CLIP_PUSH")
+        .unwrap_or_else(|_| "Windows复制测试\r\nAndroid RDPS Clipboard OK".to_string());
+    let expect_receive = std::env::var("RDPS_CLIP_EXPECT").ok();
+
+    let actions = Arc::new(Mutex::new(Vec::<ClipboardMessage>::new()));
+    let received_text = Arc::new(Mutex::new(None::<String>));
+    let backend = TestClientClipBackend {
+        client_text_to_send: push_text,
+        actions: actions.clone(),
+        received_text: received_text.clone(),
+    };
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let client_addr = stream.local_addr().unwrap();
+    let mut framed = TokioFramed::new(stream);
+    let mut connector = ClientConnector::new(
+        make_client_config(&user, &pass, Some("WIN11-CLIP"), true),
+        client_addr,
+    )
+    .with_static_channel(CliprdrClient::new(Box::new(backend)));
+
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .unwrap();
+    let tcp_stream = framed.into_inner_no_leftover();
+    let (tls_stream, server_cert) = ironrdp_tls::upgrade(tcp_stream, "localhost").await.unwrap();
+    let server_pub_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+        .unwrap()
+        .to_vec();
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut tls_framed = TokioFramed::new(tls_stream);
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut tls_framed,
+        &mut NoopNetworkClient,
+        ServerName::new("localhost"),
+        server_pub_key,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut conn_res = match outcome {
+        ConnectionOutcome::Connected(res) => res,
+        ConnectionOutcome::Redirected(_) => panic!("unexpected redirect"),
+    };
+
+    let clip_chan_id = conn_res
+        .static_channels
+        .get_channel_id_by_type::<CliprdrClient>()
+        .expect("CLIPRDR channel negotiated on live Android server");
+
+    let wait_secs = if expect_receive.is_some() { 8 } else { 2 };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(expected) = &expect_receive
+            && received_text.lock().unwrap().as_deref() == Some(expected.as_str())
+        {
+            break;
+        }
+        let queued: Vec<ClipboardMessage> = std::mem::take(&mut *actions.lock().unwrap());
+        for msg in queued {
+            let clip = conn_res
+                .static_channels
+                .get_by_type_mut::<CliprdrClient>()
+                .unwrap()
+                .channel_processor_downcast_mut::<CliprdrClient>()
+                .unwrap();
+            let svcs = match msg {
+                ClipboardMessage::SendInitiateCopy(fmts) => clip.initiate_copy(&fmts).unwrap(),
+                ClipboardMessage::SendInitiatePaste(fmt) => clip.initiate_paste(fmt).unwrap(),
+                ClipboardMessage::SendFormatData(data) => clip.submit_format_data(data).unwrap(),
+                _ => continue,
+            };
+            let msgs: Vec<_> = svcs.into();
+            if !msgs.is_empty() {
+                let encoded =
+                    client_encode_svc_messages(msgs, clip_chan_id, conn_res.user_channel_id)
+                        .unwrap();
+                tls_framed.write_all(&encoded).await.unwrap();
+            }
+        }
+
+        if let Ok(Ok((action, bytes))) =
+            tokio::time::timeout(Duration::from_millis(120), tls_framed.read_pdu()).await
+            && matches!(action, Action::X224)
+            && let Ok(ctx) = mcs::decode_send_data_indication(&bytes)
+            && let Some(svc) = conn_res
+                .static_channels
+                .get_by_channel_id_mut(ctx.channel_id)
+        {
+            let responses = svc.process(ctx.user_data).unwrap();
+            if !responses.is_empty() {
+                let encoded =
+                    client_encode_svc_messages(responses, ctx.channel_id, conn_res.user_channel_id)
+                        .unwrap();
+                tls_framed.write_all(&encoded).await.unwrap();
+            }
+        }
+    }
+
+    let got = received_text.lock().unwrap().clone();
+    println!("LIVE CLIPRDR SMOKE received from Android: {got:?}");
+    if let Some(expected) = expect_receive {
+        assert_eq!(got.as_deref(), Some(expected.as_str()));
+    }
 }

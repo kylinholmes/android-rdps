@@ -13,6 +13,7 @@ public final class DeviceStateHelper {
     private static final int POWER_MODE_NORMAL = 2;
 
     private static volatile Class<?> cachedDisplayControlClass;
+    private static volatile IBinder cachedPhysicalDisplayToken;
     private static volatile boolean loadedAndroidServers = false;
 
     private DeviceStateHelper() {}
@@ -21,18 +22,115 @@ public final class DeviceStateHelper {
         return loadedAndroidServers;
     }
 
+    public static boolean isInteractive() {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder b = (IBinder) sm.getDeclaredMethod("getService", String.class)
+                    .invoke(null, "power");
+            if (b != null) {
+                Class<?> stub = Class.forName("android.os.IPowerManager$Stub");
+                Object pm = stub.getDeclaredMethod("asInterface", IBinder.class).invoke(null, b);
+                Method isInteractive = pm.getClass().getMethod("isInteractive");
+                return Boolean.TRUE.equals(isInteractive.invoke(pm));
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    public static boolean isKeyguardLocked() {
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+            if (wms != null) {
+                Method m = wms.getClass().getMethod("isKeyguardLocked");
+                return Boolean.TRUE.equals(m.invoke(wms));
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Logically wakes the Android device if the screen is asleep so SurfaceFlinger resumes
+     * compositing Display 0 (including the Lockscreen / Keyguard) into our VirtualDisplay.
+     *
+     * @return {@code true} if a wakeup was triggered from sleep, {@code false} if already awake.
+     */
+    public static boolean wakeUpIfAsleep(InputBridge inputBridge) {
+        if (isInteractive()) {
+            return false;
+        }
+        boolean injected = false;
+        if (inputBridge != null) {
+            try {
+                long now = android.os.SystemClock.uptimeMillis();
+                android.view.KeyEvent down = new android.view.KeyEvent(
+                        now,
+                        now,
+                        android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_WAKEUP,
+                        0,
+                        0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        android.view.KeyEvent.FLAG_FROM_SYSTEM,
+                        android.view.InputDevice.SOURCE_KEYBOARD);
+                android.view.KeyEvent up = new android.view.KeyEvent(
+                        now,
+                        now,
+                        android.view.KeyEvent.ACTION_UP,
+                        android.view.KeyEvent.KEYCODE_WAKEUP,
+                        0,
+                        0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        android.view.KeyEvent.FLAG_FROM_SYSTEM,
+                        android.view.InputDevice.SOURCE_KEYBOARD);
+                inputBridge.inject(down);
+                inputBridge.inject(up);
+                injected = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!injected) {
+            try {
+                Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/input", "keyevent", "KEYCODE_WAKEUP"});
+                p.waitFor();
+            } catch (Throwable ignored) {
+            }
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + 700L;
+        while (android.os.SystemClock.uptimeMillis() < deadline) {
+            if (isInteractive()) {
+                break;
+            }
+            try {
+                Thread.sleep(35L);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+        return true;
+    }
+
     public static boolean setPhysicalDisplayPowerOff(boolean off) {
         try {
             Class<?> sc = Class.forName("android.view.SurfaceControl");
             Method setPower = sc.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
             setPower.setAccessible(true);
-            IBinder token = acquirePhysicalDisplayToken(sc);
+            IBinder token = cachedPhysicalDisplayToken;
+            if (token == null) {
+                token = acquirePhysicalDisplayToken(sc);
+                cachedPhysicalDisplayToken = token;
+            }
             if (token == null) {
                 return false;
             }
             setPower.invoke(null, token, off ? POWER_MODE_OFF : POWER_MODE_NORMAL);
             return true;
         } catch (Throwable t) {
+            cachedPhysicalDisplayToken = null;
             System.err.println("rdps-helper setDisplayPowerMode(" + off + ") failed: "
                     + DisplayCapture.unwrapMessage(t));
             return false;

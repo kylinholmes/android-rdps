@@ -29,8 +29,9 @@ use rdps_video::{
     AvcFramePacket, DisplayInfoSnapshot, InputCommand, InputCommandSender, SessionBridge,
     SessionEvent, SessionSourceConfig,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
+use crate::clipboard::{AndroidCliprdrFactory, ClipboardHub};
 use crate::egfx::{
     AndroidGfxFactory, EgfxSignalHub, EgfxSurfaceTopology, configure_egfx_viewport_surface,
     submit_egfx_avc420_au,
@@ -176,6 +177,7 @@ pub fn build_rdp_server(
     };
 
     let egfx_hub = EgfxSignalHub::new();
+    let clipboard_hub = ClipboardHub::new();
 
     // Determine initial server-offered desktop size & client-size policy:
     // - `CanvasMode::Device`: `honor_client_desktop_size = None` so `DemandActivePdu` immediately
@@ -225,6 +227,7 @@ pub fn build_rdp_server(
             shared: shared.clone(),
             source,
             egfx_hub: egfx_hub.clone(),
+            clipboard_hub: clipboard_hub.clone(),
             cursor_tx: cursor_tx.clone(),
             screen_off_tx: screen_off_tx.clone(),
             bitrate_tx: bitrate_tx.clone(),
@@ -237,6 +240,7 @@ pub fn build_rdp_server(
             desktop_size: initial_desktop_size,
             prepared_bridge: None,
         })
+        .with_cliprdr_factory(Some(Box::new(AndroidCliprdrFactory::new(clipboard_hub))))
         .with_gfx_factory(Some(Box::new(AndroidGfxFactory::new(
             egfx_hub.clone(),
             DEFAULT_MAX_FRAMES_IN_FLIGHT,
@@ -507,6 +511,7 @@ struct AndroidRdpDisplay {
     shared: Arc<Mutex<ActiveSessionState>>,
     source: SessionSourceConfig,
     egfx_hub: EgfxSignalHub,
+    clipboard_hub: ClipboardHub,
     cursor_tx: Arc<watch::Sender<(bool, bool)>>,
     screen_off_tx: Arc<watch::Sender<bool>>,
     bitrate_tx: Arc<watch::Sender<u32>>,
@@ -793,9 +798,15 @@ impl RdpServerDisplay for AndroidRdpDisplay {
             st.uinput = uinput_dev;
         }
 
+        let (remote_clip_tx, remote_clip_rx) = mpsc::unbounded_channel::<String>();
+        let clipboard_session_id = self.clipboard_hub.attach_session(remote_clip_tx);
+
         Ok(Box::new(AndroidDisplayUpdates {
             shared: self.shared.clone(),
             egfx_hub: self.egfx_hub.clone(),
+            clipboard_hub: self.clipboard_hub.clone(),
+            clipboard_session_id,
+            remote_clip_rx,
             bridge,
             canvas_mode,
             client_max_bounds: self.client_max_bounds,
@@ -847,6 +858,9 @@ enum StreamingMode {
 struct AndroidDisplayUpdates {
     shared: Arc<Mutex<ActiveSessionState>>,
     egfx_hub: EgfxSignalHub,
+    clipboard_hub: ClipboardHub,
+    clipboard_session_id: u64,
+    remote_clip_rx: mpsc::UnboundedReceiver<String>,
     bridge: SessionBridge,
     canvas_mode: CanvasMode,
     client_max_bounds: DesktopSize,
@@ -1148,6 +1162,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                 CursorConfigChanged((bool, bool)),
                 ScreenOffChanged(bool),
                 BitrateConfigChanged(u32),
+                RemoteClipboardText(String),
                 Bridge(Option<SessionEvent>),
             }
 
@@ -1199,6 +1214,9 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                             let _ = *self.redraw_rx.borrow_and_update();
                             SelectOutcome::RedrawRequested
                         }
+                        Some(text) = self.remote_clip_rx.recv() => {
+                            SelectOutcome::RemoteClipboardText(text)
+                        }
                         ev = self.bridge.next_event() => SelectOutcome::Bridge(ev),
                     }
                 }
@@ -1229,6 +1247,9 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         } => {
                             let (sz, _) = pending_layout.unwrap();
                             SelectOutcome::LayoutDebounced(sz)
+                        }
+                        Some(text) = self.remote_clip_rx.recv() => {
+                            SelectOutcome::RemoteClipboardText(text)
                         }
                         ev = self.bridge.next_event() => SelectOutcome::Bridge(ev),
                     }
@@ -1297,6 +1318,9 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                         self.bridge.set_bitrate(target);
                     }
                 }
+                SelectOutcome::RemoteClipboardText(text) => {
+                    self.bridge.set_clipboard(text);
+                }
                 SelectOutcome::EgfxDeclined => {
                     tracing::warn!(
                         "client declined AVC420 EGFX; switching session to fallback RGBA mode"
@@ -1311,6 +1335,9 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
                     }
                 }
                 SelectOutcome::Bridge(None) => return Ok(None),
+                SelectOutcome::Bridge(Some(SessionEvent::ClipboardChanged(text))) => {
+                    self.clipboard_hub.on_android_clipboard_changed(text);
+                }
                 SelectOutcome::Bridge(Some(SessionEvent::DisplayChanged(new_disp))) => {
                     let mut desktop_resized = None;
                     if self.canvas_mode == CanvasMode::Device {
@@ -1449,6 +1476,7 @@ impl RdpServerDisplayUpdates for AndroidDisplayUpdates {
 
 impl Drop for AndroidDisplayUpdates {
     fn drop(&mut self) {
+        self.clipboard_hub.detach_session(self.clipboard_session_id);
         if let Ok(mut st) = self.shared.lock() {
             st.clear_session();
         }
