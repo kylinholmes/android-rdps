@@ -17,8 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
@@ -37,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,11 +67,9 @@ fun HomeScreen(
     onStart: () -> Unit,
     onReload: () -> Unit,
     onStop: () -> Unit,
-    onProbe: () -> Unit,
-    onExport: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
     onNavigateToDisplay: () -> Unit,
-    onNavigateToSettings: () -> Unit,
+    onOpenPasswordDialog: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var showPowerMenu by remember { mutableStateOf(false) }
@@ -90,9 +87,6 @@ fun HomeScreen(
                 )
             },
             actions = {
-                IconButton(enabled = !busy, onClick = onRefresh) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新状态")
-                }
                 Box {
                     IconButton(enabled = !busy, onClick = { showPowerMenu = true }) {
                         Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "服务控制")
@@ -102,6 +96,14 @@ fun HomeScreen(
                         onDismissRequest = { showPowerMenu = false },
                     ) {
                         DropdownMenuItem(
+                            text = { Text("刷新状态") },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                            onClick = {
+                                showPowerMenu = false
+                                onRefresh()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("启动服务") },
                             leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) },
                             onClick = {
@@ -110,7 +112,7 @@ fun HomeScreen(
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("热重载配置 (SIGHUP)") },
+                            text = { Text("热重载配置") },
                             leadingIcon = { Icon(Icons.Rounded.Sync, null) },
                             onClick = {
                                 showPowerMenu = false
@@ -135,161 +137,107 @@ fun HomeScreen(
             scrollBehavior = scrollBehavior,
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        PullToRefreshBox(
+            isRefreshing = busy,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize(),
         ) {
-            if (status.running) {
-                ActiveHeroStatusCard(
-                    status = status,
-                    onClick = {
-                        onCopyText("连接地址", "${status.localIpv4}:${status.port}")
-                    },
-                )
-            } else {
-                InactiveHeroStatusCard(
-                    status = status,
-                    busy = busy,
-                    onStart = onStart,
-                )
-            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (status.running) {
+                    ActiveHeroStatusCard(
+                        status = status,
+                        onClick = {
+                            onCopyText("连接地址", "${status.localIpv4}:${status.port}")
+                        },
+                    )
+                } else {
+                    InactiveHeroStatusCard(
+                        status = status,
+                        busy = busy,
+                        onStart = onStart,
+                    )
+                }
 
-            if (!status.rawError.isNullOrBlank()) {
-                TonalCard(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    shape = RoundedCornerShape(20.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.Top,
+                if (!status.rawError.isNullOrBlank()) {
+                    TonalCard(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        shape = RoundedCornerShape(20.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Warning,
-                            contentDescription = null,
-                            modifier = Modifier.padding(top = 2.dp).size(18.dp),
-                        )
-                        Text(
-                            text = status.rawError,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                            )
+                            Text(
+                                text = status.rawError,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
                 }
-            }
 
-            // 3-column Expressive Stat Tiles (inspired by SukiSU-Nova StatsRow)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ExpressiveStatTile(
-                    value = "${status.fps} FPS",
-                    label = "目标帧率",
-                    onClick = onNavigateToDisplay,
-                    modifier = Modifier.weight(1f),
-                )
-                ExpressiveStatTile(
-                    value = "${status.bitrateKbps / 1000}M",
-                    label = "编码码率",
-                    onClick = onNavigateToDisplay,
-                    modifier = Modifier.weight(1f),
-                )
-                ExpressiveStatTile(
-                    value = if (status.canvasMode == "device") "Device" else "Client",
-                    label = "画布模式",
-                    onClick = onNavigateToDisplay,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            // Connection & System SpecSheet
-            val specRows = buildList {
-                add(
-                    SpecRow(
-                        label = "RDP 监听端点（点击复制）",
-                        value = "${status.localIpv4}:${status.port}",
-                        monospace = true,
-                        onClick = { onCopyText("RDP 端点", "${status.localIpv4}:${status.port}") },
+                // 3-column Expressive Stat Tiles
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ExpressiveStatTile(
+                        value = "${status.fps} FPS",
+                        label = "目标帧率",
+                        onClick = onNavigateToDisplay,
+                        modifier = Modifier.weight(1f),
                     )
-                )
-                add(
-                    SpecRow(
-                        label = "控制通道",
-                        value = status.controlChannel.ifBlank { "未连接" },
+                    ExpressiveStatTile(
+                        value = "${status.bitrateKbps / 1000}M",
+                        label = "编码码率",
+                        onClick = onNavigateToDisplay,
+                        modifier = Modifier.weight(1f),
                     )
-                )
-                add(
-                    SpecRow(
-                        label = "NLA 认证账号",
-                        value = if (status.credentialsConfigured) {
-                            "${status.username} · CredSSP/NTLMv2 已启用"
-                        } else {
-                            "未配置密码（请前往「设置」页配置）"
-                        },
-                        onClick = onNavigateToSettings,
-                    )
-                )
-                if (status.tlsSha256.isNotBlank()) {
-                    add(
-                        SpecRow(
-                            label = "TLS 证书 SHA-256 指纹（点击复制）",
-                            value = status.tlsSha256,
-                            monospace = true,
-                            onClick = { onCopyText("TLS SHA-256", status.tlsSha256) },
-                        )
+                    ExpressiveStatTile(
+                        value = if (status.canvasMode == "device") "Device" else "Client",
+                        label = "画布模式",
+                        onClick = onNavigateToDisplay,
+                        modifier = Modifier.weight(1f),
                     )
                 }
-                add(
-                    SpecRow(
-                        label = "输入后端 / 物理息屏",
-                        value = "${status.inputBackend} · 息屏投屏${if (status.turnScreenOff) "已开启" else "关闭"}",
-                        onClick = onNavigateToDisplay,
+
+                // Clean connection-only SpecSheet (all diagnostic / certificate / export tools live in Settings)
+                SpecSheetCard(
+                    rows = listOf(
+                        SpecRow(
+                            label = "连接地址（点击复制）",
+                            value = "${status.localIpv4}:${status.port}",
+                            monospace = true,
+                            onClick = { onCopyText("连接地址", "${status.localIpv4}:${status.port}") },
+                        ),
+                        SpecRow(
+                            label = "登录账号（点击修改密码）",
+                            value = if (status.credentialsConfigured) {
+                                "${status.username} · CredSSP/NTLMv2 已启用"
+                            } else {
+                                "未配置密码，点此立即设置"
+                            },
+                            onClick = onOpenPasswordDialog,
+                        ),
                     )
                 )
+
+                Spacer(modifier = Modifier.height(bottomPadding + 12.dp))
             }
-            SpecSheetCard(rows = specRows)
-
-            // Quick Actions SegmentedColumn
-            SectionHeading("快捷操作")
-            SegmentedColumn(
-                items = listOf(
-                    {
-                        SegmentedActionRow(
-                            icon = Icons.Rounded.Sync,
-                            title = "热重载配置 (SIGHUP)",
-                            subtitle = "立即生效快捷键、光标与凭据变更，不断开当前会话",
-                            enabled = !busy,
-                            onClick = onReload,
-                        )
-                    },
-                    {
-                        SegmentedActionRow(
-                            icon = Icons.Rounded.BugReport,
-                            title = "ROM 兼容性自检",
-                            subtitle = "探测虚拟屏、H.264 硬编、输入注入、旋转与息屏能力",
-                            enabled = !busy,
-                            onClick = onProbe,
-                        )
-                    },
-                    {
-                        SegmentedActionRow(
-                            icon = Icons.Rounded.Download,
-                            title = "导出 .rdp 与 .cer 证书",
-                            subtitle = "保存至 Download/，双击即可在 Windows mstsc 连接",
-                            enabled = !busy,
-                            onClick = onExport,
-                        )
-                    },
-                )
-            )
-
-            Spacer(modifier = Modifier.height(bottomPadding + 12.dp))
         }
     }
 }
@@ -333,13 +281,6 @@ private fun ActiveHeroStatusCard(
                     backgroundColor = contentColor.copy(alpha = 0.2f),
                     contentColor = contentColor,
                 )
-                if (status.controlChannel.contains("免 Root")) {
-                    StatusTag(
-                        label = "免 Root 通道",
-                        backgroundColor = MaterialTheme.colorScheme.tertiaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                    )
-                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -9,8 +9,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RocketLaunch
@@ -42,6 +42,7 @@ fun SettingsScreen(
     onStart: () -> Unit,
     onReload: () -> Unit,
     onStop: () -> Unit,
+    onProbe: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -150,9 +151,26 @@ fun SettingsScreen(
                 )
             )
 
-            SectionHeading("关于")
+            SectionHeading("诊断与关于")
+            SegmentedColumn(
+                items = listOf(
+                    {
+                        SegmentedActionRow(
+                            icon = Icons.Rounded.BugReport,
+                            title = "ROM 兼容性自检",
+                            subtitle = "探测虚拟屏、H.264 硬编、输入注入、旋转与息屏能力",
+                            enabled = !busy,
+                            onClick = onProbe,
+                        )
+                    },
+                )
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
             SpecSheetCard(
                 rows = listOf(
+                    SpecRow("控制通道", status.controlChannel.ifBlank { "未连接" }),
                     SpecRow("应用版本", "Android RDPS Manager v0.1.0"),
                     SpecRow("协议与视频管线", "RDP 10.7 · CredSSP/NTLMv2 · GPU Surface → AVC420"),
                     SpecRow("运行模式兼容", "Root (KernelSU / SukiSU / APatch / Magisk) & 免 Root ADB"),

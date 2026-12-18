@@ -182,22 +182,9 @@ private fun RdpsAppShell() {
                         onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon() } },
                         onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },
                         onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon() } },
-                        onProbe = {
-                            scope.launch {
-                                busy = true
-                                val r = withContext(Dispatchers.IO) { RdpsRootBridge.runProbe() }
-                                busy = false
-                                probeOutput = (r.stdout + "\n" + r.stderr).trim()
-                            }
-                        },
-                        onExport = {
-                            runAction("已导出至 Download/android-rdps.rdp & .cer") {
-                                RdpsRootBridge.exportProfiles(status.localIpv4)
-                            }
-                        },
                         onCopyText = ::copyToClipboard,
                         onNavigateToDisplay = { selectedTab = 1 },
-                        onNavigateToSettings = { selectedTab = 2 },
+                        onOpenPasswordDialog = { showPasswordDialog = true },
                     )
 
                     1 -> DisplayControlScreen(
@@ -226,6 +213,14 @@ private fun RdpsAppShell() {
                         onStart = { runAction("服务已启动") { RdpsRootBridge.startDaemon() } },
                         onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },
                         onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon() } },
+                        onProbe = {
+                            scope.launch {
+                                busy = true
+                                val r = withContext(Dispatchers.IO) { RdpsRootBridge.runProbe() }
+                                busy = false
+                                probeOutput = (r.stdout + "\n" + r.stderr).trim()
+                            }
+                        },
                         onCopyText = ::copyToClipboard,
                     )
                 }
