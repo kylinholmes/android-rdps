@@ -115,16 +115,22 @@ public final class SessionWorker {
             }
         } finally {
             running.set(false);
-            cancelActiveTouchIfNeeded();
-            if (cursorOverlay != null) {
-                cursorOverlay.close();
-            }
-            stopCapture();
+            // Restore physical display power & rotation FIRST before stopping MediaCodec
+            // (stopCapture can take ~200-500ms), ensuring clean state even under fast disconnect.
             if (screenTurnedOff) {
                 DeviceStateHelper.setPhysicalDisplayPowerOff(false);
                 screenTurnedOff = false;
             }
             restoreRotationIfNeeded();
+            cancelActiveTouchIfNeeded();
+            if (cursorOverlay != null) {
+                cursorOverlay.close();
+            }
+            stopCapture();
+            if (DeviceStateHelper.hasLoadedAndroidServers()) {
+                // Avoid Bionic C++ atexit destructor crash in libandroid_servers.so on Android 15/16.
+                Runtime.getRuntime().halt(0);
+            }
         }
     }
 
@@ -683,13 +689,17 @@ public final class SessionWorker {
             try {
                 Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
                 Object wms = wmg.getDeclaredMethod("getWindowManagerService").invoke(null);
+                // Restore `user_rotation` back to `initialRotation` FIRST and let DisplayRotation
+                // commit Settings.System.USER_ROTATION before thawing, so subsequent apps do not
+                // inherit stale ROTATION_90!
+                applyFreezeRotation(wms, initialRotation);
                 applyIgnoreOrientationRequest(wms, false);
                 applyFixedToUserRotation(wms, FIXED_TO_USER_ROTATION_DEFAULT);
-                // Always restore `user_rotation` back to `initialRotation` before thawing,
-                // because `thawDisplayRotation` leaves the last locked `user_rotation` (e.g. 90 deg)
-                // in Settings.System, which would cause subsequent apps to open in landscape!
-                applyFreezeRotation(wms, initialRotation);
                 if (!initialRotationFrozen) {
+                    try {
+                        Thread.sleep(60L);
+                    } catch (InterruptedException ignored) {
+                    }
                     applyThawRotation(wms);
                 }
             } catch (Throwable ignored) {

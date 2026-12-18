@@ -106,6 +106,21 @@ try {
             }
         }
 
+        $metaRel = "META-INF\com\google\android"
+        $metaSrcDir = Join-Path $modSrc $metaRel
+        if (Test-Path $metaSrcDir) {
+            $metaDstDir = Join-Path $stageDir $metaRel
+            New-Item -ItemType Directory -Force -Path $metaDstDir | Out-Null
+            foreach ($mf in @("update-binary", "updater-script")) {
+                $ms = Join-Path $metaSrcDir $mf
+                if (Test-Path $ms) {
+                    $raw = [System.IO.File]::ReadAllText($ms)
+                    $lf = $raw.Replace("`r`n", "`n")
+                    [System.IO.File]::WriteAllText((Join-Path $metaDstDir $mf), $lf, [System.Text.UTF8Encoding]::new($false))
+                }
+            }
+        }
+
         $filesDir = Join-Path $stageDir "files"
         New-Item -ItemType Directory -Force -Path (Join-Path $filesDir "arm64-v8a") | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $filesDir "x86_64") | Out-Null

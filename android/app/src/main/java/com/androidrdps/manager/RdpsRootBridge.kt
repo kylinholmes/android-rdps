@@ -11,6 +11,7 @@ data class RdpsStatusSnapshot(
     val pid: Int? = null,
     val bindAddr: String = "0.0.0.0",
     val port: Int = 3389,
+    val username: String = "android",
     val autostart: Boolean = true,
     val credentialsConfigured: Boolean = false,
     val canvasMode: String = "device",
@@ -44,34 +45,43 @@ object RdpsRootBridge {
         val localIp = detectLocalIpv4()
         val res = runRoot("$RDPSD_BIN --status --json --config $RDPSD_CFG")
         if (!res.ok || res.stdout.isBlank()) {
+            val errDetail = res.stderr.ifBlank { res.stdout.ifBlank { "rdpsd --status failed" } }
+            val friendly = if (errDetail.contains("Permission denied", ignoreCase = true)
+                || errDetail.contains("error=13")
+                || errDetail.contains("Cannot run program")
+            ) {
+                "未获取到 Root 权限（请在 KernelSU / SukiSU / APatch / Magisk 中授权本应用；AOSP 模拟器请使用 adb 调试）\n$errDetail"
+            } else {
+                errDetail
+            }
             return RdpsStatusSnapshot(
                 localIpv4 = localIp,
-                rawError = res.stderr.ifBlank { res.stdout.ifBlank { "rdpsd --status failed" } },
+                rawError = friendly,
             )
         }
         return try {
             val j = JSONObject(res.stdout)
-            val cfgToml = runRoot("$RDPSD_BIN --check-config --config $RDPSD_CFG").stdout
             RdpsStatusSnapshot(
                 running = j.optBoolean("running", false),
                 pid = if (j.isNull("pid")) null else j.optInt("pid"),
                 bindAddr = j.optString("bind_addr", "0.0.0.0"),
                 port = j.optInt("port", 3389),
+                username = j.optString("username", "android"),
                 autostart = j.optBoolean("autostart", true),
                 credentialsConfigured = j.optBoolean("credentials_configured", false),
-                canvasMode = parseTomlString(cfgToml, "canvas_mode", "device"),
-                androidCursor = parseTomlBool(cfgToml, "android_cursor", true),
-                clientCursor = parseTomlBool(cfgToml, "client_cursor", true),
-                turnScreenOff = parseTomlBool(cfgToml, "turn_screen_off", false),
-                fps = parseTomlInt(cfgToml, "fps", 30),
-                bitrateKbps = parseTomlInt(cfgToml, "bitrate_kbps", 16000),
-                inputBackend = parseTomlString(cfgToml, "input_backend", "auto"),
+                canvasMode = j.optString("canvas_mode", "device"),
+                androidCursor = j.optBoolean("android_cursor", true),
+                clientCursor = j.optBoolean("client_cursor", true),
+                turnScreenOff = j.optBoolean("turn_screen_off", false),
+                fps = j.optInt("fps", 30),
+                bitrateKbps = j.optInt("bitrate_kbps", 16000),
+                inputBackend = j.optString("input_backend", "auto"),
                 shortcutBack = j.optString("shortcut_back", "Esc|Alt+Left|F1"),
                 shortcutHome = j.optString("shortcut_home", "Win|Ctrl+Alt+H|Alt+Home|F2"),
                 shortcutRecents = j.optString("shortcut_recents", "Menu|Ctrl+Alt+Tab|Alt+Up|F3"),
                 rotationShortcut = j.optString("rotation_shortcut", "Ctrl+Alt+Shift+R|F4"),
-                tlsSha256 = j.optString("tls_sha256", ""),
-                tlsSha1 = j.optString("tls_sha1", ""),
+                tlsSha256 = if (j.isNull("sha256_fingerprint")) "" else j.optString("sha256_fingerprint", ""),
+                tlsSha1 = if (j.isNull("sha1_fingerprint")) "" else j.optString("sha1_fingerprint", ""),
                 localIpv4 = localIp,
             )
         } catch (t: Throwable) {
@@ -142,8 +152,36 @@ object RdpsRootBridge {
     }
 
     private fun runRoot(command: String, stdinText: String? = null): CmdResult {
+        // Support Magisk, KernelSU, KernelSU Next, SukiSU, APatch (`su -c`), plus AOSP userdebug (`su 0 sh -c`).
+        val candidates = listOf(
+            listOf("su", "-c", command),
+            listOf("/data/adb/ksu/bin/su", "-c", command),
+            listOf("/data/adb/ap/bin/su", "-c", command),
+            listOf("/sbin/su", "-c", command),
+            listOf("/debug_ramdisk/su", "-c", command),
+            listOf("su", "0", "sh", "-c", command),
+        )
+        var lastFailure = CmdResult(false, "", "su execution failed")
+        for (argv in candidates) {
+            val res = execCmd(argv, stdinText)
+            if (res.ok) return res
+            // If binary ran and returned non-zero from rdpsd itself (not usage/not-found/permission error), return it.
+            val err = res.stderr
+            val isSuWrapperErr = err.contains("Cannot run program")
+                || err.contains("No such file")
+                || err.contains("usage: su")
+                || err.contains("Permission denied")
+            if (!isSuWrapperErr) {
+                return res
+            }
+            lastFailure = res
+        }
+        return lastFailure
+    }
+
+    private fun execCmd(argv: List<String>, stdinText: String?): CmdResult {
         return try {
-            val proc = ProcessBuilder("su", "-c", command).start()
+            val proc = ProcessBuilder(argv).start()
             if (stdinText != null) {
                 proc.outputStream.bufferedWriter().use { w ->
                     w.write(stdinText)
@@ -157,27 +195,12 @@ object RdpsRootBridge {
             val code = proc.waitFor()
             CmdResult(code == 0, out.trim(), err.trim())
         } catch (t: Throwable) {
-            CmdResult(false, "", t.message ?: "su execution failed")
+            CmdResult(false, "", t.message ?: "exec failed")
         }
     }
 
     private fun shellSingleQuote(raw: String): String =
         "'" + raw.replace("'", "'\"'\"'") + "'"
-
-    private fun parseTomlString(toml: String, key: String, fallback: String): String {
-        val m = Regex("""(?m)^$key\s*=\s*"([^"]*)"""").find(toml)
-        return m?.groupValues?.getOrNull(1) ?: fallback
-    }
-
-    private fun parseTomlBool(toml: String, key: String, fallback: Boolean): Boolean {
-        val m = Regex("""(?m)^$key\s*=\s*(true|false)""").find(toml)
-        return m?.groupValues?.getOrNull(1)?.toBooleanStrictOrNull() ?: fallback
-    }
-
-    private fun parseTomlInt(toml: String, key: String, fallback: Int): Int {
-        val m = Regex("""(?m)^$key\s*=\s*(\d+)""").find(toml)
-        return m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: fallback
-    }
 
     private fun detectLocalIpv4(): String {
         return try {

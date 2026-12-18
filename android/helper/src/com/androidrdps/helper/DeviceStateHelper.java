@@ -12,7 +12,14 @@ public final class DeviceStateHelper {
     private static final int POWER_MODE_OFF = 0;
     private static final int POWER_MODE_NORMAL = 2;
 
+    private static volatile Class<?> cachedDisplayControlClass;
+    private static volatile boolean loadedAndroidServers = false;
+
     private DeviceStateHelper() {}
+
+    public static boolean hasLoadedAndroidServers() {
+        return loadedAndroidServers;
+    }
 
     public static boolean setPhysicalDisplayPowerOff(boolean off) {
         try {
@@ -32,30 +39,10 @@ public final class DeviceStateHelper {
         }
     }
 
-    private static IBinder acquirePhysicalDisplayToken(Class<?> sc) throws Exception {
-        if (Build.VERSION.SDK_INT < 34) {
-            try {
-                Method getInternal = sc.getDeclaredMethod("getInternalDisplayToken");
-                Object tok = getInternal.invoke(null);
-                if (tok instanceof IBinder) {
-                    return (IBinder) tok;
-                }
-            } catch (NoSuchMethodException ignored) {
-            }
-            try {
-                Method getIds = sc.getDeclaredMethod("getPhysicalDisplayIds");
-                long[] ids = (long[]) getIds.invoke(null);
-                if (ids != null && ids.length > 0) {
-                    Method getTok = sc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
-                    Object tok = getTok.invoke(null, ids[0]);
-                    if (tok instanceof IBinder) {
-                        return (IBinder) tok;
-                    }
-                }
-            } catch (NoSuchMethodException ignored) {
-            }
+    private static synchronized Class<?> loadDisplayControlClass() throws Exception {
+        if (cachedDisplayControlClass != null) {
+            return cachedDisplayControlClass;
         }
-
         File servicesJar = new File("/system/framework/services.jar");
         File nativeLib64 = new File("/system/lib64/libandroid_servers.so");
         File nativeLib32 = new File("/system/lib/libandroid_servers.so");
@@ -83,6 +70,44 @@ public final class DeviceStateHelper {
                 true,
                 null);
         Class<?> dc = cl.loadClass("com.android.server.display.DisplayControl");
+        // Dynamically register DisplayControl's JNI methods via libandroid_servers.so's JNI_OnLoad
+        // bound to the ClassLoader that owns DisplayControl (required on Android 14-16+).
+        Method loadLib0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+        loadLib0.setAccessible(true);
+        loadLib0.invoke(Runtime.getRuntime(), dc, "android_servers");
+        loadedAndroidServers = true;
+        cachedDisplayControlClass = dc;
+        return dc;
+    }
+
+    private static IBinder acquirePhysicalDisplayToken(Class<?> sc) throws Exception {
+        if (Build.VERSION.SDK_INT < 34) {
+            try {
+                Method getInternal = sc.getDeclaredMethod("getInternalDisplayToken");
+                Object tok = getInternal.invoke(null);
+                if (tok instanceof IBinder) {
+                    return (IBinder) tok;
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+            try {
+                Method getIds = sc.getDeclaredMethod("getPhysicalDisplayIds");
+                long[] ids = (long[]) getIds.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    Method getTok = sc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+                    Object tok = getTok.invoke(null, ids[0]);
+                    if (tok instanceof IBinder) {
+                        return (IBinder) tok;
+                    }
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+
+        Class<?> dc = loadDisplayControlClass();
+        if (dc == null) {
+            return null;
+        }
         long[] ids = (long[]) dc.getDeclaredMethod("getPhysicalDisplayIds").invoke(null);
         if (ids == null || ids.length == 0) {
             return null;
