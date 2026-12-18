@@ -183,7 +183,7 @@ private fun RdpsAppShell() {
                         onReload = { runAction("已热重载配置 (SIGHUP)") { RdpsRootBridge.reloadDaemon() } },
                         onStop = { runAction("服务已停止") { RdpsRootBridge.stopDaemon() } },
                         onCopyText = ::copyToClipboard,
-                        onNavigateToDisplay = { selectedTab = 1 },
+                        onUpdateConfig = ::applyConfigUpdate,
                         onOpenPasswordDialog = { showPasswordDialog = true },
                     )
 
@@ -192,8 +192,8 @@ private fun RdpsAppShell() {
                         busy = busy,
                         bottomPadding = bottomClearance,
                         onUpdateConfig = ::applyConfigUpdate,
-                        onEditField = { title, current, hint, numeric, onConfirm ->
-                            editDialog = EditDialogState(title, current, hint, numeric, onConfirm)
+                        onEditCustomPort = { current, onConfirm ->
+                            editDialog = EditDialogState("自定义监听端口", current, "范围 1 – 65535，默认 3389", true, onConfirm)
                         },
                     )
 

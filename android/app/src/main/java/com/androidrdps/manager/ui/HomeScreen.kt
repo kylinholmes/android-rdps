@@ -57,6 +57,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.androidrdps.manager.RdpsStatusSnapshot
 
+private enum class HomeQuickPicker {
+    FPS,
+    BITRATE,
+    CANVAS,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -68,11 +74,12 @@ fun HomeScreen(
     onReload: () -> Unit,
     onStop: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
-    onNavigateToDisplay: () -> Unit,
+    onUpdateConfig: (RdpsStatusSnapshot.() -> RdpsStatusSnapshot) -> Unit,
     onOpenPasswordDialog: () -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var showPowerMenu by remember { mutableStateOf(false) }
+    var quickPicker by remember { mutableStateOf<HomeQuickPicker?>(null) }
 
     Column(
         modifier = Modifier
@@ -190,7 +197,7 @@ fun HomeScreen(
                     }
                 }
 
-                // 3-column Expressive Stat Tiles
+                // 3-column Expressive Stat Tiles (tap directly to switch core enums in-place!)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -198,19 +205,19 @@ fun HomeScreen(
                     ExpressiveStatTile(
                         value = "${status.fps} FPS",
                         label = "目标帧率",
-                        onClick = onNavigateToDisplay,
+                        onClick = { if (!busy) quickPicker = HomeQuickPicker.FPS },
                         modifier = Modifier.weight(1f),
                     )
                     ExpressiveStatTile(
                         value = "${status.bitrateKbps / 1000}M",
                         label = "编码码率",
-                        onClick = onNavigateToDisplay,
+                        onClick = { if (!busy) quickPicker = HomeQuickPicker.BITRATE },
                         modifier = Modifier.weight(1f),
                     )
                     ExpressiveStatTile(
                         value = if (status.canvasMode == "device") "Device" else "Client",
                         label = "画布模式",
-                        onClick = onNavigateToDisplay,
+                        onClick = { if (!busy) quickPicker = HomeQuickPicker.CANVAS },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -239,6 +246,34 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(bottomPadding + 12.dp))
             }
         }
+    }
+
+    when (quickPicker) {
+        HomeQuickPicker.FPS -> EnumPickerSheet(
+            title = "目标帧率",
+            selectedValue = status.fps,
+            choices = RdpsEnumChoices.fpsOptions,
+            onDismiss = { quickPicker = null },
+            onSelect = { fps -> onUpdateConfig { copy(fps = fps) } },
+        )
+
+        HomeQuickPicker.BITRATE -> EnumPickerSheet(
+            title = "视频码率",
+            selectedValue = status.bitrateKbps,
+            choices = RdpsEnumChoices.bitrateOptions,
+            onDismiss = { quickPicker = null },
+            onSelect = { kbps -> onUpdateConfig { copy(bitrateKbps = kbps) } },
+        )
+
+        HomeQuickPicker.CANVAS -> EnumPickerSheet(
+            title = "画布适配模式",
+            selectedValue = status.canvasMode,
+            choices = RdpsEnumChoices.canvasModes,
+            onDismiss = { quickPicker = null },
+            onSelect = { mode -> onUpdateConfig { copy(canvasMode = mode) } },
+        )
+
+        null -> {}
     }
 }
 

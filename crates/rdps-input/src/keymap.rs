@@ -118,6 +118,9 @@ pub struct ModifierState {
 enum TriggerKey {
     Exact { code: u8, extended: bool },
     AnyWin,
+    AnyAlt,
+    AnyCtrl,
+    AnyShift,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,22 +188,52 @@ impl HotkeyBinding {
                     && self.alt == mods.alt
                     && self.shift == mods.shift
             }
+            TriggerKey::AnyAlt => {
+                let is_alt_key = code == 0x38;
+                is_alt_key
+                    && self.ctrl == mods.ctrl
+                    && self.shift == mods.shift
+                    && self.win == mods.win
+            }
+            TriggerKey::AnyCtrl => {
+                let is_ctrl_key = code == 0x1D;
+                is_ctrl_key
+                    && self.alt == mods.alt
+                    && self.shift == mods.shift
+                    && self.win == mods.win
+            }
+            TriggerKey::AnyShift => {
+                let is_shift_key = !extended && (code == 0x2A || code == 0x36);
+                is_shift_key
+                    && self.ctrl == mods.ctrl
+                    && self.alt == mods.alt
+                    && self.win == mods.win
+            }
             TriggerKey::Exact {
                 code: exp_code,
                 extended: exp_ext,
             } => {
-                // If trigger itself is LWin or RWin, ignore `mods.win` self-flag
                 let win_ok = if exp_ext && (exp_code == 0x5B || exp_code == 0x5C) {
                     true
                 } else {
                     self.win == mods.win
                 };
-                code == exp_code
-                    && extended == exp_ext
-                    && self.ctrl == mods.ctrl
-                    && self.alt == mods.alt
-                    && self.shift == mods.shift
-                    && win_ok
+                let alt_ok = if exp_code == 0x38 {
+                    true
+                } else {
+                    self.alt == mods.alt
+                };
+                let ctrl_ok = if exp_code == 0x1D {
+                    true
+                } else {
+                    self.ctrl == mods.ctrl
+                };
+                let shift_ok = if !exp_ext && (exp_code == 0x2A || exp_code == 0x36) {
+                    true
+                } else {
+                    self.shift == mods.shift
+                };
+                code == exp_code && extended == exp_ext && ctrl_ok && alt_ok && shift_ok && win_ok
             }
         }
     }
@@ -327,6 +360,15 @@ fn parse_trigger_token(lower: &str) -> Result<TriggerKey, String> {
         "win" | "super" | "meta" | "cmd" => Ok(TriggerKey::AnyWin),
         "lwin" => exact(0x5B, true),
         "rwin" => exact(0x5C, true),
+        "alt" | "option" => Ok(TriggerKey::AnyAlt),
+        "lalt" => exact(0x38, false),
+        "ralt" => exact(0x38, true),
+        "ctrl" | "control" | "ctl" => Ok(TriggerKey::AnyCtrl),
+        "lctrl" => exact(0x1D, false),
+        "rctrl" => exact(0x1D, true),
+        "shift" => Ok(TriggerKey::AnyShift),
+        "lshift" => exact(0x2A, false),
+        "rshift" => exact(0x36, false),
         "menu" | "apps" | "app" => exact(0x5D, true),
         "esc" | "escape" => exact(0x01, false),
         "tab" => exact(0x0F, false),
@@ -490,5 +532,21 @@ mod tests {
             }
         ));
         assert!(HotkeySet::parse("Hyper+FooKey").is_err());
+
+        // Standalone modifier triggers such as "Alt" must parse and match cleanly.
+        let alt_back = ShortcutBindings::from_specs("Alt", "Win", "Menu", "F4").unwrap();
+        assert_eq!(
+            alt_back.match_keydown(
+                0x38,
+                false,
+                ModifierState {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                }
+            ),
+            Some(InterceptedShortcut::NavigateKey(ANDROID_KEYCODE_BACK))
+        );
     }
 }
